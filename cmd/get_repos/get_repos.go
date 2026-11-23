@@ -41,9 +41,10 @@ func dirExists(path string) (bool, error) {
 }
 
 // getRepos returns map { 'org' --> list of repos } for all devstats projects
-// Repositories that a project explicitly excludes (GHA2DB_EXCLUDE_REPOS) are not on its lists: they are neither
-// cloned/pulled for it nor scanned for commits. The exclude lists are returned too (database --> excluded repos).
-func getRepos(ctx *lib.Ctx) (map[string]string, map[string]map[string]struct{}, map[string]map[string]struct{}, map[string]map[string]bool) {
+// Repositories that a project explicitly excludes (GHA2DB_EXCLUDE_REPOS, or their owner in GHA2DB_EXCLUDE_ORGS)
+// are not on its lists: they are neither cloned/pulled for it nor scanned for commits. The exclude lists are
+// returned too (database --> excluded repos, database --> excluded orgs).
+func getRepos(ctx *lib.Ctx) (map[string]string, map[string]map[string]struct{}, map[string]map[string]struct{}, map[string]map[string]bool, map[string]map[string]bool) {
 
 	// Process all projects, or restrict from environment variable?
 	onlyProjects := make(map[string]bool)
@@ -70,6 +71,7 @@ func getRepos(ctx *lib.Ctx) (map[string]string, map[string]map[string]struct{}, 
 	lib.FatalOnError(yaml.Unmarshal(data, &projects))
 	dbs := make(map[string]string)
 	excludes := make(map[string]map[string]bool)
+	excludeOrgs := make(map[string]map[string]bool)
 	for name, proj := range projects.Projects {
 		if lib.IsProjectDisabled(ctx, name, proj.Disabled) || (selectedProjects && !onlyProjects[name]) {
 			continue
@@ -77,6 +79,7 @@ func getRepos(ctx *lib.Ctx) (map[string]string, map[string]map[string]struct{}, 
 		dbs[proj.PDB] = proj.FilesSkipPattern
 		project := proj
 		excludes[proj.PDB] = lib.ProjectExcludeRepos(ctx, &project)
+		excludeOrgs[proj.PDB] = lib.ProjectExcludeOrgs(ctx, &project)
 	}
 
 	allRepos := make(map[string]map[string]struct{})
@@ -102,6 +105,7 @@ func getRepos(ctx *lib.Ctx) (map[string]string, map[string]map[string]struct{}, 
 
 		// Create map of distinct "org" --> list of repos
 		nExcluded := 0
+		nOrgExcluded := 0
 		for _, repo := range repos {
 			ary := strings.Split(repo, "/")
 			if len(ary) != 2 {
@@ -112,6 +116,13 @@ func getRepos(ctx *lib.Ctx) (map[string]string, map[string]map[string]struct{}, 
 				nExcluded++
 				if ctx.Debug > 0 {
 					lib.Printf("%s: %s is excluded (GHA2DB_EXCLUDE_REPOS), skipping\n", db, repo)
+				}
+				continue
+			}
+			if lib.RepoExcludedBy(nil, excludeOrgs[db], repo) != "" {
+				nOrgExcluded++
+				if ctx.Debug > 0 {
+					lib.Printf("%s: %s is excluded (GHA2DB_EXCLUDE_ORGS), skipping\n", db, repo)
 				}
 				continue
 			}
@@ -131,10 +142,13 @@ func getRepos(ctx *lib.Ctx) (map[string]string, map[string]map[string]struct{}, 
 		if nExcluded > 0 {
 			lib.Printf("%s: skipped %d excluded repo(s) (GHA2DB_EXCLUDE_REPOS)\n", db, nExcluded)
 		}
+		if nOrgExcluded > 0 {
+			lib.Printf("%s: skipped %d repo(s) of excluded org(s) (GHA2DB_EXCLUDE_ORGS)\n", db, nOrgExcluded)
+		}
 	}
 
 	// return final map
-	return dbs, allRepos, dbRepos, excludes
+	return dbs, allRepos, dbRepos, excludes, excludeOrgs
 }
 
 // processRepo - processes single repo (clone or reset+pull) in a separate thread/goroutine
@@ -886,7 +900,7 @@ func main() {
 		}
 	}()
 	if !ctx.SkipGetRepos {
-		dbs, repos, repoDBs, excludes := getRepos(&ctx)
+		dbs, repos, repoDBs, excludes, excludeOrgs := getRepos(&ctx)
 		if ctx.Debug > 0 {
 			lib.Printf("dbs: %+v\n", dbs)
 			lib.Printf("repos: %+v\n", repos)
@@ -905,7 +919,7 @@ func main() {
 			backfillPushEventCommits(&ctx, dbs, repoDBs)
 		}
 		if ctx.RestoreOrphanCommits {
-			restoreOrphanCommits(&ctx, dbs, repoDBs, excludes)
+			restoreOrphanCommits(&ctx, dbs, repoDBs, excludes, excludeOrgs)
 		}
 		if ctx.ProcessCommits {
 			processCommits(&ctx, dbs)

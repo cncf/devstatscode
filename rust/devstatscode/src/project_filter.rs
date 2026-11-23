@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::context::GoRegex;
 use crate::error::{fatal_on_err, fatal_on_error};
-use crate::gha::{actor_hit, repo_hit};
+use crate::gha::{actor_hit, repo_excluded_by, repo_hit};
 use crate::map::{strings_map_to_array, strings_map_to_set};
 use crate::projects::{is_project_disabled, AllProjects, Project};
 use crate::yamlv2::de as yde;
@@ -65,12 +65,20 @@ impl ProjectFilter {
     }
 
     /// Go `ProjectFilter.RepoExcluded`: is this repository (full name)
-    /// explicitly excluded by the project (`GHA2DB_EXCLUDE_REPOS`)?
+    /// explicitly excluded by the project: by its name
+    /// (`GHA2DB_EXCLUDE_REPOS`) or by its owner (`GHA2DB_EXCLUDE_ORGS`)?
     pub fn repo_excluded(&self, repo_name: &str) -> bool {
+        !self.repo_excluded_by(repo_name).is_empty()
+    }
+
+    /// Go `ProjectFilter.RepoExcludedBy`: the project's setting that excludes
+    /// this repository (full name): "GHA2DB_EXCLUDE_REPOS",
+    /// "GHA2DB_EXCLUDE_ORGS" or "" when it is not excluded.
+    pub fn repo_excluded_by(&self, repo_name: &str) -> &'static str {
         let Some(ctx) = self.rules_ctx() else {
-            return false;
+            return "";
         };
-        ctx.exclude_repos.contains_key(repo_name)
+        repo_excluded_by(&ctx.exclude_repos, &ctx.exclude_orgs, repo_name)
     }
 
     /// Go `ProjectFilter.ActorHit`: does this actor pass the project's actor
@@ -102,13 +110,17 @@ impl ProjectFilter {
         } else {
             ""
         };
+        let mut excluded = format!("{} excluded repo(s)", ctx.exclude_repos.len());
+        if !ctx.exclude_orgs.is_empty() {
+            excluded.push_str(&format!(", {} excluded org(s)", ctx.exclude_orgs.len()));
+        }
         format!(
-            "project '{}'{}: {}, {}, {} excluded repo(s), exact {}, actors filter {}",
+            "project '{}'{}: {}, {}, {}, exact {}, actors filter {}",
             self.name,
             mode,
             names_info("org", &self.forg, self.org_re.as_ref()),
             names_info("repo", &self.frepo, self.repo_re.as_ref()),
-            ctx.exclude_repos.len(),
+            excluded,
             ctx.exact,
             ctx.actors_filter
         )
@@ -278,6 +290,24 @@ pub fn project_exclude_repos(ctx: &Ctx, project: &Project) -> BTreeMap<String, b
     ctx.exclude_repos.clone()
 }
 
+/// Go `ProjectExcludeOrgs`: the repository owners a project explicitly
+/// excludes with all their repositories (`GHA2DB_EXCLUDE_ORGS`), resolved
+/// like [`project_exclude_repos`] resolves the excluded repositories: the
+/// value of the project's `env` when it defines one (unless `ENV_SET`), else
+/// the one from the environment (`ctx.exclude_orgs`).
+pub fn project_exclude_orgs(ctx: &Ctx, project: &Project) -> BTreeMap<String, bool> {
+    if std::env::var("ENV_SET").unwrap_or_default().is_empty() {
+        if let Some(excludes) = project.env.get("GHA2DB_EXCLUDE_ORGS") {
+            return excludes
+                .split(',')
+                .filter(|exclude| !exclude.is_empty())
+                .map(|exclude| (exclude.to_string(), true))
+                .collect();
+        }
+    }
+    ctx.exclude_orgs.clone()
+}
+
 /// Go `os.Setenv` failure conditions (`setenv: invalid argument`).
 fn setenv(key: &str, value: &str) {
     if key.is_empty() || key.contains('=') || key.contains('\0') || value.contains('\0') {
@@ -369,7 +399,12 @@ projects:
     impl EnvGuard {
         fn new() -> EnvGuard {
             let lock = env_lock();
-            let names = ["ENV_SET", "GHA2DB_EXCLUDE_REPOS", "GHA2DB_EXACT"];
+            let names = [
+                "ENV_SET",
+                "GHA2DB_EXCLUDE_REPOS",
+                "GHA2DB_EXCLUDE_ORGS",
+                "GHA2DB_EXACT",
+            ];
             let saved = names
                 .iter()
                 .map(|n| (*n, std::env::var(n).ok()))
@@ -671,6 +706,216 @@ projects:
         assert_eq!(ctx.exclude_repos, set(&["env/repo"]));
         // No list anywhere: nothing is excluded
         assert!(project_exclude_repos(&Ctx::default(), &Project::default()).is_empty());
+    }
+
+    /// Go `TestProjectFilterExcludeOrgs`.
+    #[test]
+    fn project_filter_exclude_orgs_cases() {
+        let _guard = EnvGuard::new();
+        let ctx = Ctx::default();
+        // proj: follows three orgs, excludes one of them (an archive org), one outside owner and one repository
+        // plugins: regexp rules and one excluded owner
+        let yaml = r#"
+projects:
+  proj:
+    psql_db: proj
+    command_line: ['neworg,neworg-archive,otherorg']
+    env: {GHA2DB_EXCLUDE_ORGS: 'neworg-archive,someone', GHA2DB_EXCLUDE_REPOS: 'neworg/website'}
+  plugins:
+    psql_db: plugins
+    command_line: ['regexp:(?i)^(fluent|.+\/fluentd?-plugin-.+)$']
+    env: {GHA2DB_EXCLUDE_ORGS: 'forker'}
+  plain: {psql_db: plain, command_line: ['neworg']}
+"#;
+        let all: AllProjects = yde::unmarshal(yaml.as_bytes()).expect("exclude orgs projects.yaml");
+
+        let f = new_project_filter(&ctx, Some(&all), "proj", "p.yaml", false);
+        assert_eq!(
+            f.info(),
+            "project 'proj': 3 org(s), any repo, 1 excluded repo(s), 2 excluded org(s), exact false, actors filter false"
+        );
+        assert_eq!(
+            std::env::var("GHA2DB_EXCLUDE_ORGS").unwrap_or_default(),
+            "neworg-archive,someone"
+        );
+        assert_eq!(f.ctx.as_ref().expect("ctx").exclude_orgs.len(), 2);
+        // Every repository of an excluded owner is rejected, also when the project's rules list that org
+        assert!(f.hit("neworg/repo", "a") && f.hit("otherorg/x", "a") && f.repo_hit("neworg/repo"));
+        assert!(
+            !f.hit("neworg-archive/repo", "a")
+                && !f.repo_hit("neworg-archive/other")
+                && !f.hit("neworg/website", "a")
+                && !f.repo_hit("someone/dotfiles")
+        );
+        // repo_excluded / repo_excluded_by: the names list first, then the owners list; exact names
+        let excluded = [
+            ("neworg/repo", ""),
+            ("neworg/website", "GHA2DB_EXCLUDE_REPOS"),
+            ("neworg-archive/repo", "GHA2DB_EXCLUDE_ORGS"),
+            ("neworg-archive/a/b", "GHA2DB_EXCLUDE_ORGS"),
+            ("someone/dotfiles", "GHA2DB_EXCLUDE_ORGS"),
+            ("Someone/dotfiles", ""),
+            ("neworg-archive", ""),
+            ("elsewhere/repo", ""),
+            ("", ""),
+        ];
+        for (name, exp) in excluded {
+            assert_eq!(f.repo_excluded_by(name), exp, "repo_excluded_by({name:?})");
+            assert_eq!(
+                f.repo_excluded(name),
+                !exp.is_empty(),
+                "repo_excluded({name:?})"
+            );
+        }
+
+        // Regexp rules: an excluded owner is rejected although the name matches
+        crate::env::remove_var("GHA2DB_EXCLUDE_REPOS");
+        crate::env::remove_var("GHA2DB_EXCLUDE_ORGS");
+        let f = new_project_filter(&ctx, Some(&all), "plugins", "p.yaml", false);
+        assert_eq!(
+            f.info(),
+            "project 'plugins': org regexp '(?i)^(fluent|.+\\/fluentd?-plugin-.+)$', any repo, 0 excluded repo(s), 1 excluded org(s), exact false, actors filter false"
+        );
+        assert!(
+            f.hit("fluent/fluentd", "a")
+                && f.hit("any/fluent-plugin-x", "a")
+                && !f.hit("forker/fluent-plugin-x", "a")
+                && !f.hit("any/other", "a")
+        );
+        assert_eq!(
+            f.repo_excluded_by("forker/fluent-plugin-x"),
+            "GHA2DB_EXCLUDE_ORGS"
+        );
+        assert!(!f.repo_excluded("any/fluent-plugin-x"));
+
+        // Without the setting nothing changes: the info line has no org part
+        crate::env::remove_var("GHA2DB_EXCLUDE_ORGS");
+        let f = new_project_filter(&ctx, Some(&all), "plain", "p.yaml", false);
+        assert_eq!(
+            f.info(),
+            "project 'plain': 1 org(s), any repo, 0 excluded repo(s), exact false, actors filter false"
+        );
+        assert!(f.ctx.as_ref().expect("ctx").exclude_orgs.is_empty());
+        assert!(
+            !f.repo_excluded("neworg-archive/repo")
+                && f.repo_excluded_by("neworg/repo").is_empty()
+                && f.hit("neworg/repo", "a")
+        );
+
+        // ENV_SET: the environment is already the project's, the project's env is not applied
+        crate::env::set_var("ENV_SET", "1");
+        let f = new_project_filter(&ctx, Some(&all), "proj", "p.yaml", false);
+        assert!(f.ctx.as_ref().expect("ctx").exclude_orgs.is_empty());
+        assert!(f.hit("neworg-archive/repo", "a") && !f.repo_excluded("neworg-archive/repo"));
+        // ... the environment's own list is used then
+        crate::env::set_var("GHA2DB_EXCLUDE_ORGS", "otherorg");
+        let f = new_project_filter(&ctx, Some(&all), "proj", "p.yaml", false);
+        assert!(!f.hit("otherorg/x", "a") && f.hit("neworg-archive/repo", "a"));
+        assert_eq!(f.repo_excluded_by("otherorg/x"), "GHA2DB_EXCLUDE_ORGS");
+        crate::env::remove_var("ENV_SET");
+        crate::env::remove_var("GHA2DB_EXCLUDE_ORGS");
+
+        // No project: nothing is excluded
+        let f = new_project_filter(&ctx, None, "proj", "p.yaml", false);
+        assert!(
+            !f.repo_excluded("neworg-archive/repo")
+                && f.repo_excluded_by("neworg-archive/repo").is_empty()
+        );
+    }
+
+    /// Go `TestProjectExcludeOrgs`.
+    #[test]
+    fn project_exclude_orgs_cases() {
+        let _guard = EnvGuard::new();
+        let set = |names: &[&str]| -> BTreeMap<String, bool> {
+            names.iter().map(|n| (n.to_string(), true)).collect()
+        };
+        // The list of the environment, the way Ctx::init() parses it
+        crate::env::set_var("GHA2DB_EXCLUDE_ORGS", "envorg");
+        let ctx = Ctx {
+            exclude_orgs: set(&["envorg"]),
+            ..Ctx::default()
+        };
+        struct Case {
+            name: &'static str,
+            env: &'static [(&'static str, &'static str)],
+            env_set: bool,
+            expected: BTreeMap<String, bool>,
+        }
+        let cases = [
+            Case {
+                name: "the project's list",
+                env: &[("GHA2DB_EXCLUDE_ORGS", "openebs-archive,mayadata-io")],
+                env_set: false,
+                expected: set(&["openebs-archive", "mayadata-io"]),
+            },
+            Case {
+                name: "one owner next to the names list",
+                env: &[
+                    ("GHA2DB_EXCLUDE_ORGS", "migtools"),
+                    ("GHA2DB_EXCLUDE_REPOS", "a/b"),
+                ],
+                env_set: false,
+                expected: set(&["migtools"]),
+            },
+            Case {
+                name: "empty items are dropped, names are not trimmed (like Ctx::init)",
+                env: &[("GHA2DB_EXCLUDE_ORGS", "a,,b, c,")],
+                env_set: false,
+                expected: set(&["a", "b", " c"]),
+            },
+            Case {
+                name: "an empty project list wins over the environment",
+                env: &[("GHA2DB_EXCLUDE_ORGS", "")],
+                env_set: false,
+                expected: set(&[]),
+            },
+            Case {
+                name: "no project env: the environment",
+                env: &[],
+                env_set: false,
+                expected: set(&["envorg"]),
+            },
+            Case {
+                name: "project env without the list: the environment",
+                env: &[("GHA2DB_EXCLUDE_REPOS", "a/b")],
+                env_set: false,
+                expected: set(&["envorg"]),
+            },
+            Case {
+                name: "ENV_SET: the environment already is the project's",
+                env: &[("GHA2DB_EXCLUDE_ORGS", "openebs-archive")],
+                env_set: true,
+                expected: set(&["envorg"]),
+            },
+        ];
+        for case in cases {
+            set_or_unset("ENV_SET", case.env_set.then_some("1"));
+            let project = Project {
+                pdb: "db".to_string(),
+                env: case
+                    .env
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect(),
+                ..Project::default()
+            };
+            assert_eq!(
+                project_exclude_orgs(&ctx, &project),
+                case.expected,
+                "{}",
+                case.name
+            );
+        }
+        crate::env::remove_var("ENV_SET");
+        // Neither the environment nor the context is changed (get_repos asks for many projects in one run)
+        assert_eq!(
+            std::env::var("GHA2DB_EXCLUDE_ORGS").unwrap_or_default(),
+            "envorg"
+        );
+        assert_eq!(ctx.exclude_orgs, set(&["envorg"]));
+        // No list anywhere: nothing is excluded
+        assert!(project_exclude_orgs(&Ctx::default(), &Project::default()).is_empty());
     }
 
     #[test]

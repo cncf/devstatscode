@@ -12,7 +12,7 @@
 //! `timestamp` column keeps only the wall clock (old GH Archive hours carry
 //! `-08:00` offsets whose wall clock is the UTC hour).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, FixedOffset, NaiveDate};
 use serde::de::{self, Deserializer, Visitor};
@@ -768,6 +768,29 @@ pub fn actor_hit(ctx: &Ctx, actor_name: &str) -> bool {
     allowed && !forbidden
 }
 
+/// Go `RepoExcludedBy`: the setting that excludes this repository (full
+/// name): "GHA2DB_EXCLUDE_REPOS" when the name is in `exclude_repos`,
+/// "GHA2DB_EXCLUDE_ORGS" when its owner (the part before the first "/") is in
+/// `exclude_orgs`, "" when it is not excluded. A name without an owner
+/// (pre-2015 format) is never excluded by its owner.
+pub fn repo_excluded_by(
+    exclude_repos: &BTreeMap<String, bool>,
+    exclude_orgs: &BTreeMap<String, bool>,
+    full_name: &str,
+) -> &'static str {
+    if exclude_repos.contains_key(full_name) {
+        return "GHA2DB_EXCLUDE_REPOS";
+    }
+    if !exclude_orgs.is_empty() {
+        if let Some(idx) = full_name.find('/') {
+            if idx > 0 && exclude_orgs.contains_key(&full_name[..idx]) {
+                return "GHA2DB_EXCLUDE_ORGS";
+            }
+        }
+    }
+    ""
+}
+
 /// Go `RepoHit`: are we interested in this `org/repo`? `forg`/`frepo` are
 /// the org/repo name sets (an empty set is Go's nil map), `org_re`/`repo_re`
 /// the `regexp:` alternatives.
@@ -785,6 +808,10 @@ pub fn repo_hit(
     }
     // If given repo full name is in the exclude list, signal no hit
     if ctx.exclude_repos.contains_key(full_name) {
+        return false;
+    }
+    // The same when the owner of the repo is in the excluded orgs list
+    if !repo_excluded_by(&BTreeMap::new(), &ctx.exclude_orgs, full_name).is_empty() {
         return false;
     }
     let exact = ctx.exact;
@@ -932,7 +959,6 @@ pub fn compare_float64_ptr(p1: Option<f64>, p2: Option<f64>) -> bool {
 mod tests {
     use super::*;
     use crate::context::Ctx;
-    use std::collections::BTreeMap;
 
     fn set(items: &[&str]) -> BTreeSet<String> {
         items.iter().map(|s| s.to_string()).collect()
@@ -981,6 +1007,7 @@ mod tests {
         #[derive(Default)]
         struct T {
             excludes: &'static [&'static str],
+            exclude_orgs: &'static [&'static str],
             exact: bool,
             full_name: &'static str,
             forg: &'static [&'static str],
@@ -1446,11 +1473,104 @@ mod tests {
                 hit: true,
                 ..T::default()
             },
+            // GHA2DB_EXCLUDE_ORGS: every repository of an excluded owner is rejected
+            T {
+                full_name: "abc/def",
+                forg: &["abc"],
+                exclude_orgs: &["abc"],
+                ..T::default()
+            },
+            T {
+                full_name: "abc/def",
+                forg: &["abc"],
+                exclude_orgs: &["xyz"],
+                hit: true,
+                ..T::default()
+            },
+            // no org/repo rules at all: everything hits but the excluded owner
+            T {
+                full_name: "abc/def",
+                exclude_orgs: &["abc"],
+                ..T::default()
+            },
+            T {
+                full_name: "abd/def",
+                exclude_orgs: &["abc"],
+                hit: true,
+                ..T::default()
+            },
+            // the owner must match exactly: no prefix, no other case, not the repository part, not the full name
+            T {
+                full_name: "abc/def",
+                forg: &["abc"],
+                exclude_orgs: &["ab", "ABC", "abc/def", "def", "abcd"],
+                hit: true,
+                ..T::default()
+            },
+            // a full repository name given as an org rule (direct hit) is rejected too
+            T {
+                exact: true,
+                full_name: "abc/def",
+                forg: &["abc/def"],
+                exclude_orgs: &["abc"],
+                ..T::default()
+            },
+            // regexp rules
+            T {
+                full_name: "any-org/fluentd-plugin-x",
+                org_re: Some(FLUENT),
+                exclude_orgs: &["any-org"],
+                ..T::default()
+            },
+            T {
+                full_name: "other-org/fluentd-plugin-x",
+                org_re: Some(FLUENT),
+                exclude_orgs: &["any-org"],
+                hit: true,
+                ..T::default()
+            },
+            // a pre-2015 name without an owner is never excluded by an owner
+            T {
+                exact: true,
+                full_name: "abc",
+                forg: &["abc"],
+                exclude_orgs: &["abc"],
+                hit: true,
+                ..T::default()
+            },
+            // both lists
+            T {
+                full_name: "abc/def",
+                forg: &["abc"],
+                excludes: &["abc/ghi"],
+                exclude_orgs: &["abc"],
+                ..T::default()
+            },
+            T {
+                full_name: "abc/ghi",
+                forg: &["abc"],
+                excludes: &["abc/ghi"],
+                exclude_orgs: &["xyz"],
+                ..T::default()
+            },
+            T {
+                full_name: "abc/def",
+                forg: &["abc"],
+                excludes: &["abc/ghi"],
+                exclude_orgs: &["xyz"],
+                hit: true,
+                ..T::default()
+            },
         ];
         let mut ctx = Ctx::default();
         for (i, t) in cases.iter().enumerate() {
             ctx.exclude_repos = t
                 .excludes
+                .iter()
+                .map(|s| (s.to_string(), true))
+                .collect::<BTreeMap<_, _>>();
+            ctx.exclude_orgs = t
+                .exclude_orgs
                 .iter()
                 .map(|s| (s.to_string(), true))
                 .collect::<BTreeMap<_, _>>();
@@ -1466,6 +1586,77 @@ mod tests {
                 repo_re.as_ref(),
             );
             assert_eq!(got, t.hit, "test number {}: {}", i + 1, t.full_name);
+        }
+    }
+
+    // gha_test.go: TestRepoExcludedBy
+    #[test]
+    fn repo_excluded_by_cases() {
+        let map = |names: &[(&str, bool)]| -> BTreeMap<String, bool> {
+            names.iter().map(|(n, v)| (n.to_string(), *v)).collect()
+        };
+        let repos = map(&[("org/repo", true), ("both/repo", true)]);
+        let orgs = map(&[("badorg", true), ("both", true), ("User", true)]);
+        let none = BTreeMap::new();
+        // being on the list is what counts (like for the names list), not the map value
+        let repos_false = map(&[("org/repo", false)]);
+        let orgs_false = map(&[("badorg", false)]);
+        struct Case<'a> {
+            repos: &'a BTreeMap<String, bool>,
+            orgs: &'a BTreeMap<String, bool>,
+            full_name: &'static str,
+            expected: &'static str,
+        }
+        let case = |repos, orgs, full_name, expected| Case {
+            repos,
+            orgs,
+            full_name,
+            expected,
+        };
+        let cases = [
+            case(&repos, &orgs, "org/repo", "GHA2DB_EXCLUDE_REPOS"),
+            case(&repos, &orgs, "org/other", ""),
+            case(&repos, &orgs, "badorg/any", "GHA2DB_EXCLUDE_ORGS"),
+            case(&repos, &orgs, "badorg/any/more", "GHA2DB_EXCLUDE_ORGS"),
+            // the name list is checked first
+            case(&repos, &orgs, "both/repo", "GHA2DB_EXCLUDE_REPOS"),
+            case(&repos, &orgs, "both/other", "GHA2DB_EXCLUDE_ORGS"),
+            // owners are compared exactly, like the names
+            case(&repos, &orgs, "User/dotfiles", "GHA2DB_EXCLUDE_ORGS"),
+            case(&repos, &orgs, "user/dotfiles", ""),
+            case(&repos, &orgs, "BADORG/any", ""),
+            case(&repos, &orgs, "xbadorg/any", ""),
+            case(&repos, &orgs, "badorgx/any", ""),
+            // the owner is the part before the first slash; a name without an owner has none
+            case(&repos, &orgs, "badorg", ""),
+            case(&repos, &orgs, "badorg/", "GHA2DB_EXCLUDE_ORGS"),
+            case(&repos, &orgs, "/badorg", ""),
+            case(&repos, &orgs, "", ""),
+            case(&none, &none, "org/repo", ""),
+            case(&repos, &none, "badorg/any", ""),
+            case(&none, &orgs, "org/repo", ""),
+            case(&none, &orgs, "badorg/any", "GHA2DB_EXCLUDE_ORGS"),
+            case(
+                &repos_false,
+                &orgs_false,
+                "badorg/any",
+                "GHA2DB_EXCLUDE_ORGS",
+            ),
+            case(
+                &repos_false,
+                &orgs_false,
+                "org/repo",
+                "GHA2DB_EXCLUDE_REPOS",
+            ),
+        ];
+        for (i, t) in cases.iter().enumerate() {
+            assert_eq!(
+                repo_excluded_by(t.repos, t.orgs, t.full_name),
+                t.expected,
+                "test number {}: {}",
+                i + 1,
+                t.full_name
+            );
         }
     }
 

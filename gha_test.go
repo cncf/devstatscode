@@ -295,14 +295,15 @@ func TestRepoHit(t *testing.T) {
 	// Test cases
 	var ctx lib.Ctx
 	var testCases = []struct {
-		excludes map[string]bool
-		exact    bool
-		fullName string
-		forg     map[string]struct{}
-		frepo    map[string]struct{}
-		orgRE    *regexp.Regexp
-		repoRE   *regexp.Regexp
-		hit      bool
+		excludes    map[string]bool
+		excludeOrgs map[string]bool
+		exact       bool
+		fullName    string
+		forg        map[string]struct{}
+		frepo       map[string]struct{}
+		orgRE       *regexp.Regexp
+		repoRE      *regexp.Regexp
+		hit         bool
 	}{
 		{
 			exact:    true,
@@ -683,12 +684,89 @@ func TestRepoHit(t *testing.T) {
 			orgRE:    regexp.MustCompile(`(?i)^(fluent|fluent-plugins-nursery\/.*fluent.*|.+\/fluentd?-plugin-.+|baritolog\/barito-fluent-plugin|blacknight95\/aws-fluent-plugin-kinesis|sumologic\/fluentd-kubernetes-sumologic|sumologic\/fluentd-output-sumologic|wallynegima\/scenario-manager-plugin|aliyun\/aliyun-odps-fluentd-plugin|awslabs\/aws-fluent-plugin-kinesis|campanja\/fluent-output-router|grafana\/loki\/|jdoconnor\/fluentd_https_out|newrelic\/newrelic-fluentd-output|roma42427\/filter_wms_auth|scalyr\/scalyr-fluentd|sebryu\/fluent_plugin_in_websocket|tagomoris\/fluent-helper-plugin-spec|y-ken\/fluent-mixin-rewrite-tag-name|y-ken\/fluent-mixin-type-converter)$`),
 			hit:      true,
 		},
+		// GHA2DB_EXCLUDE_ORGS: every repository of an excluded owner is rejected
+		{
+			fullName:    "abc/def",
+			forg:        map[string]struct{}{"abc": {}},
+			excludeOrgs: map[string]bool{"abc": true},
+		},
+		{
+			fullName:    "abc/def",
+			forg:        map[string]struct{}{"abc": {}},
+			excludeOrgs: map[string]bool{"xyz": true},
+			hit:         true,
+		},
+		// no org/repo rules at all: everything hits but the excluded owner
+		{
+			fullName:    "abc/def",
+			excludeOrgs: map[string]bool{"abc": true},
+		},
+		{
+			fullName:    "abd/def",
+			excludeOrgs: map[string]bool{"abc": true},
+			hit:         true,
+		},
+		// the owner must match exactly: no prefix, no other case, not the repository part, not the full name
+		{
+			fullName:    "abc/def",
+			forg:        map[string]struct{}{"abc": {}},
+			excludeOrgs: map[string]bool{"ab": true, "ABC": true, "abc/def": true, "def": true, "abcd": true},
+			hit:         true,
+		},
+		// a full repository name given as an org rule (direct hit) is rejected too
+		{
+			exact:       true,
+			fullName:    "abc/def",
+			forg:        map[string]struct{}{"abc/def": {}},
+			excludeOrgs: map[string]bool{"abc": true},
+		},
+		// regexp rules
+		{
+			fullName:    "any-org/fluentd-plugin-x",
+			orgRE:       regexp.MustCompile(`^(fluent|fluent-plugins-nursery\/.*fluent.*|.+\/fluentd?-plugin-.+)$`),
+			excludeOrgs: map[string]bool{"any-org": true},
+		},
+		{
+			fullName:    "other-org/fluentd-plugin-x",
+			orgRE:       regexp.MustCompile(`^(fluent|fluent-plugins-nursery\/.*fluent.*|.+\/fluentd?-plugin-.+)$`),
+			excludeOrgs: map[string]bool{"any-org": true},
+			hit:         true,
+		},
+		// a pre-2015 name without an owner is never excluded by an owner
+		{
+			exact:       true,
+			fullName:    "abc",
+			forg:        map[string]struct{}{"abc": {}},
+			excludeOrgs: map[string]bool{"abc": true},
+			hit:         true,
+		},
+		// both lists
+		{
+			fullName:    "abc/def",
+			forg:        map[string]struct{}{"abc": {}},
+			excludes:    map[string]bool{"abc/ghi": true},
+			excludeOrgs: map[string]bool{"abc": true},
+		},
+		{
+			fullName:    "abc/ghi",
+			forg:        map[string]struct{}{"abc": {}},
+			excludes:    map[string]bool{"abc/ghi": true},
+			excludeOrgs: map[string]bool{"xyz": true},
+		},
+		{
+			fullName:    "abc/def",
+			forg:        map[string]struct{}{"abc": {}},
+			excludes:    map[string]bool{"abc/ghi": true},
+			excludeOrgs: map[string]bool{"xyz": true},
+			hit:         true,
+		},
 	}
 
 	// Execute test cases
 	for index, test := range testCases {
 		expected := test.hit
 		ctx.ExcludeRepos = test.excludes
+		ctx.ExcludeOrgs = test.excludeOrgs
 		ctx.Exact = test.exact
 		got := lib.RepoHit(&ctx, test.fullName, test.forg, test.frepo, test.orgRE, test.repoRE)
 		if got != expected {
@@ -696,6 +774,49 @@ func TestRepoHit(t *testing.T) {
 				"test number %d, expected '%v', got '%v', test case: %+v",
 				index+1, expected, got, test,
 			)
+		}
+	}
+}
+
+func TestRepoExcludedBy(t *testing.T) {
+	repos := map[string]bool{"org/repo": true, "both/repo": true}
+	orgs := map[string]bool{"badorg": true, "both": true, "User": true}
+	var testCases = []struct {
+		repos    map[string]bool
+		orgs     map[string]bool
+		fullName string
+		expected string
+	}{
+		{repos, orgs, "org/repo", "GHA2DB_EXCLUDE_REPOS"},
+		{repos, orgs, "org/other", ""},
+		{repos, orgs, "badorg/any", "GHA2DB_EXCLUDE_ORGS"},
+		{repos, orgs, "badorg/any/more", "GHA2DB_EXCLUDE_ORGS"},
+		// the name list is checked first
+		{repos, orgs, "both/repo", "GHA2DB_EXCLUDE_REPOS"},
+		{repos, orgs, "both/other", "GHA2DB_EXCLUDE_ORGS"},
+		// owners are compared exactly, like the names
+		{repos, orgs, "User/dotfiles", "GHA2DB_EXCLUDE_ORGS"},
+		{repos, orgs, "user/dotfiles", ""},
+		{repos, orgs, "BADORG/any", ""},
+		{repos, orgs, "xbadorg/any", ""},
+		{repos, orgs, "badorgx/any", ""},
+		// the owner is the part before the first slash; a name without an owner has none
+		{repos, orgs, "badorg", ""},
+		{repos, orgs, "badorg/", "GHA2DB_EXCLUDE_ORGS"},
+		{repos, orgs, "/badorg", ""},
+		{repos, orgs, "", ""},
+		{nil, nil, "org/repo", ""},
+		{repos, nil, "badorg/any", ""},
+		{nil, orgs, "org/repo", ""},
+		{nil, orgs, "badorg/any", "GHA2DB_EXCLUDE_ORGS"},
+		// being on the list is what counts (like for the names list), not the map value
+		{map[string]bool{"org/repo": false}, map[string]bool{"badorg": false}, "badorg/any", "GHA2DB_EXCLUDE_ORGS"},
+		{map[string]bool{"org/repo": false}, map[string]bool{"badorg": false}, "org/repo", "GHA2DB_EXCLUDE_REPOS"},
+	}
+	for index, test := range testCases {
+		got := lib.RepoExcludedBy(test.repos, test.orgs, test.fullName)
+		if got != test.expected {
+			t.Errorf("test number %d, expected '%v', got '%v', test case: %+v", index+1, test.expected, got, test)
 		}
 	}
 }

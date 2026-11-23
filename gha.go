@@ -519,6 +519,23 @@ func ActorHit(ctx *Ctx, actorName string) bool {
 	return false
 }
 
+// RepoExcludedBy - the setting that excludes this repository (full name): "GHA2DB_EXCLUDE_REPOS" when the name is
+// in excludeRepos, "GHA2DB_EXCLUDE_ORGS" when its owner (the part before the first "/") is in excludeOrgs,
+// "" when it is not excluded. A name without an owner (pre-2015 format) is never excluded by its owner.
+func RepoExcludedBy(excludeRepos, excludeOrgs map[string]bool, fullName string) string {
+	if _, ok := excludeRepos[fullName]; ok {
+		return "GHA2DB_EXCLUDE_REPOS"
+	}
+	if len(excludeOrgs) > 0 {
+		if idx := strings.Index(fullName, "/"); idx > 0 {
+			if _, ok := excludeOrgs[fullName[:idx]]; ok {
+				return "GHA2DB_EXCLUDE_ORGS"
+			}
+		}
+	}
+	return ""
+}
+
 // RepoHit - are we interested in this org/repo ?
 func RepoHit(ctx *Ctx, fullName string, forg, frepo map[string]struct{}, orgRE, repoRE *regexp.Regexp) bool {
 	// Return false if no repo name
@@ -528,6 +545,10 @@ func RepoHit(ctx *Ctx, fullName string, forg, frepo map[string]struct{}, orgRE, 
 	// If given repo full name is in the exclude list, signal no hit
 	_, ok := ctx.ExcludeRepos[fullName]
 	if ok {
+		return false
+	}
+	// The same when the owner of the repo is in the excluded orgs list
+	if RepoExcludedBy(nil, ctx.ExcludeOrgs, fullName) != "" {
 		return false
 	}
 	exact := ctx.Exact

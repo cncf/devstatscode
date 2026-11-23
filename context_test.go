@@ -267,6 +267,7 @@ func TestInit(t *testing.T) {
 		ProjectsOverride:         map[string]bool{},
 		AffiliationsJSON:         "github_users.json",
 		ExcludeRepos:             map[string]bool{},
+		ExcludeOrgs:              map[string]bool{},
 		InputDBs:                 []string{},
 		OutputDB:                 "",
 		TmOffset:                 0,
@@ -1728,6 +1729,31 @@ func TestInit(t *testing.T) {
 			),
 		},
 		{
+			"Setting exclude orgs",
+			map[string]string{"GHA2DB_EXCLUDE_ORGS": "org1,,some-user,org1"},
+			dynamicSetFields(
+				t,
+				defaultContext.CopyContext(),
+				map[string]interface{}{"ExcludeOrgs": map[string]bool{
+					"org1":      true,
+					"some-user": true,
+				},
+				},
+			),
+		},
+		{
+			"Setting exclude repos and exclude orgs",
+			map[string]string{"GHA2DB_EXCLUDE_REPOS": "org1/repo2", "GHA2DB_EXCLUDE_ORGS": "org3"},
+			dynamicSetFields(
+				t,
+				defaultContext.CopyContext(),
+				map[string]interface{}{
+					"ExcludeRepos": map[string]bool{"org1/repo2": true},
+					"ExcludeOrgs":  map[string]bool{"org3": true},
+				},
+			),
+		},
+		{
 			"Setting exclude variables",
 			map[string]string{"GHA2DB_EXCLUDE_VARS": "hostname,projects_health_partial_html,,"},
 			dynamicSetFields(
@@ -1969,6 +1995,8 @@ func TestInit(t *testing.T) {
 		testlib.MakeComparableMap(&test.expectedContext.ProjectsOverride)
 		testlib.MakeComparableMap(&gotContext.ExcludeRepos)
 		testlib.MakeComparableMap(&test.expectedContext.ExcludeRepos)
+		testlib.MakeComparableMap(&gotContext.ExcludeOrgs)
+		testlib.MakeComparableMap(&test.expectedContext.ExcludeOrgs)
 		testlib.MakeComparableMap(&gotContext.ExcludeVars)
 		testlib.MakeComparableMap(&test.expectedContext.ExcludeVars)
 		testlib.MakeComparableMap(&gotContext.OnlyVars)

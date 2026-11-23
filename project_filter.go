@@ -151,6 +151,24 @@ func ProjectExcludeRepos(ctx *Ctx, project *Project) map[string]bool {
 	return ctx.ExcludeRepos
 }
 
+// ProjectExcludeOrgs - the repository owners a project explicitly excludes with all their repositories
+// (GHA2DB_EXCLUDE_ORGS), resolved like ProjectExcludeRepos resolves the excluded repositories: the value of the
+// project's `env` when it defines one (unless ENV_SET), else the one from the environment (ctx.ExcludeOrgs).
+func ProjectExcludeOrgs(ctx *Ctx, project *Project) map[string]bool {
+	if os.Getenv("ENV_SET") == "" {
+		if excludes, ok := project.Env["GHA2DB_EXCLUDE_ORGS"]; ok {
+			excludeOrgs := make(map[string]bool)
+			for _, exclude := range strings.Split(excludes, ",") {
+				if exclude != "" {
+					excludeOrgs[exclude] = true
+				}
+			}
+			return excludeOrgs
+		}
+	}
+	return ctx.ExcludeOrgs
+}
+
 // Active - is there a project whose rules are applied?
 func (f *ProjectFilter) Active() bool {
 	return f.Name != ""
@@ -169,13 +187,19 @@ func (f *ProjectFilter) RepoHit(repoName string) bool {
 	return RepoHit(f.Ctx, repoName, f.Forg, f.Frepo, f.OrgRE, f.RepoRE)
 }
 
-// RepoExcluded - is this repository (full name) explicitly excluded by the project (GHA2DB_EXCLUDE_REPOS)?
+// RepoExcluded - is this repository (full name) explicitly excluded by the project: by its name
+// (GHA2DB_EXCLUDE_REPOS) or by its owner (GHA2DB_EXCLUDE_ORGS)?
 func (f *ProjectFilter) RepoExcluded(repoName string) bool {
+	return f.RepoExcludedBy(repoName) != ""
+}
+
+// RepoExcludedBy - the project's setting that excludes this repository (full name): "GHA2DB_EXCLUDE_REPOS",
+// "GHA2DB_EXCLUDE_ORGS" or "" when it is not excluded
+func (f *ProjectFilter) RepoExcludedBy(repoName string) string {
 	if f.Name == "" {
-		return false
+		return ""
 	}
-	_, excluded := f.Ctx.ExcludeRepos[repoName]
-	return excluded
+	return RepoExcludedBy(f.Ctx.ExcludeRepos, f.Ctx.ExcludeOrgs, repoName)
 }
 
 // ActorHit - does this actor pass the project's actor rules (GHA2DB_ACTORS_FILTER/ALLOW/FORBID)?
@@ -208,8 +232,12 @@ func (f *ProjectFilter) Info() string {
 	} else if f.Hist {
 		mode = " (historical rules: none, using command_line)"
 	}
+	excluded := fmt.Sprintf("%d excluded repo(s)", len(f.Ctx.ExcludeRepos))
+	if len(f.Ctx.ExcludeOrgs) > 0 {
+		excluded += fmt.Sprintf(", %d excluded org(s)", len(f.Ctx.ExcludeOrgs))
+	}
 	return fmt.Sprintf(
-		"project '%s'%s: %s, %s, %d excluded repo(s), exact %v, actors filter %v",
-		f.Name, mode, namesInfo("org", f.Forg, f.OrgRE), namesInfo("repo", f.Frepo, f.RepoRE), len(f.Ctx.ExcludeRepos), f.Ctx.Exact, f.Ctx.ActorsFilter,
+		"project '%s'%s: %s, %s, %s, exact %v, actors filter %v",
+		f.Name, mode, namesInfo("org", f.Forg, f.OrgRE), namesInfo("repo", f.Frepo, f.RepoRE), excluded, f.Ctx.Exact, f.Ctx.ActorsFilter,
 	)
 }

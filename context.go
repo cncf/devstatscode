@@ -95,6 +95,7 @@ type Ctx struct {
 	ProjectsOverride         map[string]bool              // From GHA2DB_PROJECTS_OVERRIDE, get_repos and ./devstats tools - for example "-pro1,+pro2" means never sync pro1 and always sync pro2 (even if disabled in `projects.yaml`).
 	AffiliationsJSON         string                       // From GHA2DB_AFFILIATIONS_JSON, import_affs tool - set main affiliations file, default "github_users.json"
 	ExcludeRepos             map[string]bool              // From GHA2DB_EXCLUDE_REPOS, gha2db, ghapi2db, get_repos, reconcile_dbs tools, default "" - comma separated list of repos to exclude, example: "theupdateframework/notary,theupdateframework/other"
+	ExcludeOrgs              map[string]bool              // From GHA2DB_EXCLUDE_ORGS, gha2db, ghapi2db, get_repos, reconcile_dbs tools, default "" - comma separated list of repository owners (organizations or users) to exclude with all their repos, example: "kubernetes-retired,some-user"
 	InputDBs                 []string                     // From GHA2DB_INPUT_DBS, merge_dbs tool - list of input databases to merge, order matters - first one will insert on a clean DB, next will do insert ignore (to avoid constraints failure due to common data)
 	OutputDB                 string                       // From GHA2DB_OUTPUT_DB, merge_dbs tool - output database to merge into
 	TmOffset                 int                          // From GHA2DB_TMOFFSET, gha2db_sync tool - uses time offset to decide when to calculate various metrics, default offset is 0 which means UTC, good offset for USA is -6, and for Poland is 1 or 2
@@ -656,6 +657,18 @@ func (ctx *Ctx) Init() {
 		}
 	}
 
+	// Exclude orgs (all repos of the listed repository owners)
+	excludes = os.Getenv("GHA2DB_EXCLUDE_ORGS")
+	ctx.ExcludeOrgs = make(map[string]bool)
+	if excludes != "" {
+		excludeArray := strings.Split(excludes, ",")
+		for _, exclude := range excludeArray {
+			if exclude != "" {
+				ctx.ExcludeOrgs[exclude] = true
+			}
+		}
+	}
+
 	// Exclude vars
 	excludes = os.Getenv("GHA2DB_EXCLUDE_VARS")
 	ctx.ExcludeVars = make(map[string]bool)
@@ -1099,6 +1112,7 @@ func (ctx *Ctx) CopyContext() *Ctx {
 		ProjectsOverride:         ctx.ProjectsOverride,
 		AffiliationsJSON:         ctx.AffiliationsJSON,
 		ExcludeRepos:             ctx.ExcludeRepos,
+		ExcludeOrgs:              ctx.ExcludeOrgs,
 		InputDBs:                 ctx.InputDBs,
 		OutputDB:                 ctx.OutputDB,
 		TmOffset:                 ctx.TmOffset,

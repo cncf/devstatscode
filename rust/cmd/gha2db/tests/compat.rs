@@ -1119,6 +1119,178 @@ fn exclude_repos_2020() {
 }
 
 #[test]
+fn exclude_orgs_2020() {
+    // GHA2DB_EXCLUDE_ORGS: every repository of an excluded owner is rejected,
+    // whatever the org/repo rules are (names, regexp, none).
+    let s = check(
+        Case::new("excludeorgs")
+            .fixture(H2020)
+            .env("GHA2DB_EXCLUDE_ORGS", "nextcloud,aws")
+            .args(&["2020-05-01", "10", "2020-05-01", "10", "dotnet,nextcloud"])
+            .args(&[
+                "2020-05-01",
+                "10",
+                "2020-05-01",
+                "10",
+                "regexp:^(dotnet|aws|matrix-org)$",
+            ])
+            .args(&["2020-05-01", "10", "2020-05-01", "10"]),
+    );
+    both(&s, |s| {
+        for i in 0..3 {
+            assert_eq!(s.code(i), Some(0));
+        }
+        // dotnet: 62 of the hour's 210 events (nextcloud's 42 are excluded)
+        s.expect_line(
+            0,
+            "Parsed: <archive>/2020-05-01-10.json.gz: 210 JSONs, found 62 matching, events 62",
+        );
+        // dotnet's 62 (stored by the first run) and matrix-org's 32 (aws's 32 are excluded)
+        s.expect_line(
+            1,
+            "Parsed: <archive>/2020-05-01-10.json.gz: 210 JSONs, found 94 matching, events 32",
+        );
+        // no rules: all 210 but nextcloud's 42 and aws's 32
+        s.expect_line(
+            2,
+            "Parsed: <archive>/2020-05-01-10.json.gz: 210 JSONs, found 136 matching, events 42",
+        );
+        assert_eq!(s.count("select count(*) from gha_events"), 136);
+        assert_eq!(s.count("select count(*) from gha_events where dup_repo_name like 'nextcloud/%' or dup_repo_name like 'aws/%'"), 0);
+        assert_eq!(
+            s.count("select count(*) from gha_repos where org_login in ('nextcloud', 'aws') or name like 'nextcloud/%' or name like 'aws/%'"),
+            0
+        );
+        assert_eq!(
+            s.count("select count(*) from gha_events where dup_repo_name like 'dotnet/%'"),
+            62
+        );
+        assert_eq!(
+            s.count("select count(*) from gha_events where dup_repo_name like 'matrix-org/%'"),
+            32
+        );
+        // the owner is compared, not a part of the name
+        assert_eq!(s.count("select count(*) from gha_events where dup_repo_name = 'stefan-niedermann/nextcloud-notes'"), 1);
+    });
+}
+
+#[test]
+fn exclude_orgs_and_repos_2020() {
+    // Both lists together; owners are compared exactly like the names:
+    // `Nextcloud`, `dot` and `dotnet/runtime` exclude nothing.
+    let s = check(
+        Case::new("excludeboth")
+            .fixture(H2020)
+            .env("GHA2DB_EXCLUDE_REPOS", "dotnet/roslyn,nextcloud/server")
+            .env(
+                "GHA2DB_EXCLUDE_ORGS",
+                "aws,,matrix-org,Nextcloud,dot,dotnet/runtime",
+            )
+            .args(&[
+                "2020-05-01",
+                "10",
+                "2020-05-01",
+                "10",
+                "regexp:^(dotnet|aws|nextcloud|matrix-org)$",
+            ]),
+    );
+    both(&s, |s| {
+        assert_eq!(s.code(0), Some(0));
+        // dotnet 62 - 16 (roslyn) and nextcloud 42 - 13 (server)
+        s.expect_line(
+            0,
+            "Parsed: <archive>/2020-05-01-10.json.gz: 210 JSONs, found 75 matching, events 75",
+        );
+        assert_eq!(s.count("select count(*) from gha_events where dup_repo_name in ('dotnet/roslyn', 'nextcloud/server')"), 0);
+        assert_eq!(s.count("select count(*) from gha_events where dup_repo_name like 'aws/%' or dup_repo_name like 'matrix-org/%'"), 0);
+        assert_eq!(
+            s.count("select count(*) from gha_events where dup_repo_name like 'dotnet/%'"),
+            46
+        );
+        assert_eq!(
+            s.count("select count(*) from gha_events where dup_repo_name like 'nextcloud/%'"),
+            29
+        );
+        assert_eq!(
+            s.count("select count(*) from gha_events where dup_repo_name = 'dotnet/runtime'"),
+            4
+        );
+    });
+}
+
+#[test]
+fn exclude_orgs_exact_2020() {
+    // Exact mode: a full repository name given as a rule is rejected too when its owner is excluded.
+    let s = check(
+        Case::new("excludeorgsexact")
+            .fixture(H2020)
+            .env("GHA2DB_EXACT", "1")
+            .env("GHA2DB_EXCLUDE_ORGS", "dotnet")
+            .args(&[
+                "2020-05-01",
+                "10",
+                "2020-05-01",
+                "10",
+                "dotnet/roslyn,nextcloud/server,nextcloud/spreed",
+            ]),
+    );
+    both(&s, |s| {
+        assert_eq!(s.code(0), Some(0));
+        s.expect_line(
+            0,
+            "Parsed: <archive>/2020-05-01-10.json.gz: 210 JSONs, found 23 matching, events 23",
+        );
+        assert_eq!(
+            s.column("select distinct dup_repo_name from gha_events order by 1"),
+            vec![
+                "nextcloud/server".to_string(),
+                "nextcloud/spreed".to_string()
+            ]
+        );
+    });
+}
+
+#[test]
+fn exclude_orgs_old_format_2013() {
+    // Pre-2015 events: `organization/name`, or the name alone for a user's repository. A name without an
+    // owner is never excluded by an owner: the repositories `gitlist` and `DineOn` stay, mozilla's 33 events go.
+    let s = check(
+        Case::new("excludeorgsold")
+            .fixture(H2013)
+            .env("GHA2DB_OLDFMT", "1")
+            .env("GHA2DB_EXCLUDE_ORGS", "mozilla,gitlist,DineOn")
+            .args(&["2013-06-01", "10", "2013-06-01", "10"]),
+    );
+    both(&s, |s| {
+        assert_eq!(s.code(0), Some(0));
+        s.expect_prefix(
+            0,
+            "Parsed: <archive>/2013-06-01-10.json.gz: 171 JSONs, found ",
+        );
+        // 156 events with a repository (see old_format_2013) minus mozilla's 33
+        assert_eq!(s.count("select count(*) from gha_events"), 123);
+        assert_eq!(
+            s.count("select count(*) from gha_repos where org_login = 'mozilla' or name like 'mozilla/%'"),
+            0
+        );
+        assert_eq!(
+            s.count("select count(*) from gha_events where dup_repo_name = 'gitlist'"),
+            25
+        );
+        assert_eq!(
+            s.count("select count(*) from gha_events where dup_repo_name = 'DineOn'"),
+            23
+        );
+        // old-format rows keep the bare repository name; the organization is in gha_repos
+        assert_eq!(
+            s.column("select name from gha_repos where org_login = 'adobe' order by 1"),
+            vec!["brackets".to_string(), "brackets-phonegap".to_string()]
+        );
+        assert_eq!(s.count("select count(*) from gha_events where dup_repo_name in ('brackets', 'brackets-phonegap')"), 11);
+    });
+}
+
+#[test]
 fn actors_filter_2020() {
     let s = check(
         Case::new("actors")

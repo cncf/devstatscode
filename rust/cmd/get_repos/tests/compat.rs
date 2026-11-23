@@ -6214,3 +6214,474 @@ fn exclude_repos_all_excluded() {
     assert_eq!(rs.error(0).as_deref(), Some("No repos to process"));
     rs.expect_line(0, "<db>: skipped 1 excluded repo(s) (GHA2DB_EXCLUDE_REPOS)");
 }
+
+// ------------------------------------------- exclude list (GHA2DB_EXCLUDE_ORGS)
+
+/// One project excluding every repository of the owner `acme` and, by name,
+/// `org/zeta` and `acme/alpha` (a name on both lists).
+const EXCLUDE_ORGS_YAML: &str = "projects:\n  proj:\n    name: Proj\n    command_line: [ \"x\" ]\n    psql_db: {db}\n    order: 1\n    files_skip_pattern: '\\.md$'\n    env:\n      GHA2DB_EXCLUDE_ORGS: acme\n      GHA2DB_EXCLUDE_REPOS: org/zeta,acme/alpha\n";
+/// One project excluding the owner `acme` only.
+const EXCLUDE_ACME_YAML: &str = "projects:\n  proj:\n    name: Proj\n    command_line: [ \"x\" ]\n    psql_db: {db}\n    order: 1\n    files_skip_pattern: '\\.md$'\n    env:\n      GHA2DB_EXCLUDE_ORGS: acme\n";
+/// Two projects on two databases, only the first one excludes the owner `acme`.
+const EXCLUDE_ACME_TWO_YAML: &str = "projects:\n  proj:\n    name: Proj\n    command_line: [ \"x\" ]\n    psql_db: {db}\n    order: 1\n    files_skip_pattern: '\\.md$'\n    env:\n      GHA2DB_EXCLUDE_ORGS: acme\n  proj2:\n    name: Proj2\n    command_line: [ \"y\" ]\n    psql_db: {db2}\n    order: 2\n";
+/// One project excluding the owner `arch` (an archive organization).
+const EXCLUDE_ARCH_YAML: &str = "projects:\n  proj:\n    name: Proj\n    command_line: [ \"x\" ]\n    psql_db: {db}\n    order: 1\n    files_skip_pattern: '\\.md$'\n    env:\n      GHA2DB_EXCLUDE_ORGS: arch\n";
+/// The same, and `arch/renamed` is on the names list too.
+const EXCLUDE_ARCH_BOTH_YAML: &str = "projects:\n  proj:\n    name: Proj\n    command_line: [ \"x\" ]\n    psql_db: {db}\n    order: 1\n    files_skip_pattern: '\\.md$'\n    env:\n      GHA2DB_EXCLUDE_ORGS: arch\n      GHA2DB_EXCLUDE_REPOS: arch/renamed\n";
+/// `acme/alpha` with a PushEvent (so the backfill has a reason to look at it).
+const SEED_ALPHA: &str = "insert into gha_repos(id, name, org_id, org_login) values (102, 'acme/alpha', 20, 'acme');
+insert into gha_events(id, type, actor_id, repo_id, created_at, org_id, dup_actor_login, dup_repo_name) values (2001, 'PushEvent', 2, 102, '2020-01-04 01:00:00', 20, 'bob', 'acme/alpha');";
+/// The repository of `org/repo` (same id) moved to the organization `arch`:
+/// `arch/renamed` carries the newest native event, so it is the current name.
+const SEED_MOVED_TO_ARCH: &str = "insert into gha_repos(id, name, org_id, org_login) values (100, 'arch/renamed', 30, 'arch');
+insert into gha_events(id, type, actor_id, repo_id, created_at, org_id, dup_actor_login, dup_repo_name) values (3001, 'PushEvent', 1, 100, '2020-01-06 01:00:00', 30, 'alice', 'arch/renamed');";
+
+/// Every repository of an owner in the project's `GHA2DB_EXCLUDE_ORGS` (the
+/// project's `env`) is on none of the project's lists: not pulled, not part
+/// of the cncf/gitdm output. The names list is checked first (`acme/alpha` is
+/// on both lists and counts as an excluded name). The project's list wins
+/// over the one of the environment (`org`), like in the project's own
+/// gha2db_sync.
+#[test]
+fn exclude_orgs_project_list() {
+    let case = Case::new("exclude_orgs_project_list")
+        .yaml(EXCLUDE_ORGS_YAML)
+        .process_repos()
+        .debug()
+        .unordered()
+        .env("GHA2DB_EXTERNAL_INFO", "1")
+        .env("GHA2DB_EXCLUDE_ORGS", "org")
+        .extra(&["org/zeta", "acme/alpha", "acme/beta"])
+        .also(SEED_MORE_REPOS);
+    let Some(rs) = both(&case) else {
+        return;
+    };
+    assert_eq!(rs.code(0), Some(0));
+    rs.expect_line(0, "repos: map[org:map[org/repo:{}]]");
+    rs.expect_line(0, "repoDBs: map[<db>:map[org/repo:{}]]");
+    for r in ["org/zeta", "acme/alpha"] {
+        rs.expect_line(
+            0,
+            &format!("<db>: {r} is excluded (GHA2DB_EXCLUDE_REPOS), skipping"),
+        );
+    }
+    rs.expect_line(
+        0,
+        "<db>: acme/beta is excluded (GHA2DB_EXCLUDE_ORGS), skipping",
+    );
+    rs.expect_no_line(
+        0,
+        "<db>: acme/alpha is excluded (GHA2DB_EXCLUDE_ORGS), skipping",
+    );
+    rs.expect_line(0, "<db>: skipped 2 excluded repo(s) (GHA2DB_EXCLUDE_REPOS)");
+    rs.expect_line(
+        0,
+        "<db>: skipped 1 repo(s) of excluded org(s) (GHA2DB_EXCLUDE_ORGS)",
+    );
+    for r in ["org/zeta", "acme/alpha", "acme/beta"] {
+        rs.expect_no_prefix(0, &format!("Pulling {r}"));
+        rs.expect_no_line(0, &format!("  '{r}',"));
+    }
+    rs.expect_line(0, "Pulled org/repo: took <dur>");
+    rs.expect_line(0, "  'org/repo',");
+    rs.expect_line(0, "Successfully processed 1/1 repos");
+}
+
+/// A project without a list of its own uses the one of the environment
+/// (empty items and unknown owners are harmless). Without debug only the
+/// per-database summary line is printed.
+#[test]
+fn exclude_orgs_environment() {
+    let case = Case::new("exclude_orgs_environment")
+        .process_repos()
+        .unordered()
+        .env("GHA2DB_EXCLUDE_ORGS", "acme,,unknown")
+        .extra(&["acme/alpha", "acme/beta"])
+        .also("insert into gha_repos(id, name, org_id, org_login) values (102, 'acme/alpha', 20, 'acme'), (103, 'acme/beta', 20, 'acme');");
+    let Some(rs) = both(&case) else {
+        return;
+    };
+    assert_eq!(rs.code(0), Some(0));
+    rs.expect_line(
+        0,
+        "<db>: skipped 2 repo(s) of excluded org(s) (GHA2DB_EXCLUDE_ORGS)",
+    );
+    assert_eq!(rs.count_prefix(0, "<db>: skipped "), 1);
+    rs.expect_no_prefix(0, "<db>: acme/");
+    rs.expect_no_prefix(0, "Pulling acme/");
+    rs.expect_line(0, "Successfully processed 1/1 repos");
+}
+
+/// `ENV_SET`: the caller (devstats) already prepared the project's
+/// environment, so the lists of the environment are the project's and the
+/// ones in projects.yaml are not consulted (neither the owners nor the names).
+#[test]
+fn exclude_orgs_env_set() {
+    let case = Case::new("exclude_orgs_env_set")
+        .yaml(EXCLUDE_ORGS_YAML)
+        .process_repos()
+        .debug()
+        .unordered()
+        .env("ENV_SET", "1")
+        .env("GHA2DB_EXCLUDE_ORGS", "org")
+        .extra(&["org/zeta", "acme/alpha", "acme/beta"])
+        .also(SEED_MORE_REPOS);
+    let Some(rs) = both(&case) else {
+        return;
+    };
+    assert_eq!(rs.code(0), Some(0));
+    rs.expect_line(0, "repos: map[acme:map[acme/alpha:{} acme/beta:{}]]");
+    for r in ["org/repo", "org/zeta"] {
+        rs.expect_line(
+            0,
+            &format!("<db>: {r} is excluded (GHA2DB_EXCLUDE_ORGS), skipping"),
+        );
+        rs.expect_no_prefix(0, &format!("Pulling {r}"));
+    }
+    rs.expect_line(
+        0,
+        "<db>: skipped 2 repo(s) of excluded org(s) (GHA2DB_EXCLUDE_ORGS)",
+    );
+    assert_eq!(rs.count_prefix(0, "<db>: skipped "), 1);
+    rs.expect_line(0, "Successfully processed 2/2 repos");
+}
+
+/// Owners are compared exactly, like the names: a prefix, another case, a
+/// longer name or a full repository name excludes nothing, and nothing about
+/// excludes is printed.
+#[test]
+fn exclude_orgs_nothing_to_skip() {
+    let case = Case::new("exclude_orgs_nothing_to_skip")
+        .process_repos()
+        .debug()
+        .unordered()
+        .env("GHA2DB_EXCLUDE_ORGS", "other,or,ORG,orgs,org/repo,repo")
+        .extra(&["org/zeta"])
+        .also("insert into gha_repos(id, name, org_id, org_login) values (101, 'org/zeta', 10, 'org');");
+    let Some(rs) = both(&case) else {
+        return;
+    };
+    assert_eq!(rs.code(0), Some(0));
+    rs.expect_line(0, "repos: map[org:map[org/repo:{} org/zeta:{}]]");
+    rs.expect_no_prefix(0, "<db>: skipped ");
+    rs.expect_no_prefix(0, "<db>: org/");
+    rs.expect_line(0, "Successfully processed 2/2 repos");
+}
+
+/// A repository of an excluded owner gets no commits either: the PushEvent
+/// commit backfill, the orphan commit restore and the commit files/LOC steps
+/// never see it, while the project's other repository is processed as usual
+/// (commits 2-4 backfilled, commit 1 restored).
+#[test]
+fn exclude_orgs_no_commits() {
+    let case = Case::new("exclude_orgs_no_commits")
+        .yaml(EXCLUDE_ACME_YAML)
+        .debug()
+        .mode("1")
+        .orphan(WIDE_RANGE)
+        .process_commits()
+        .extra(&["acme/alpha"])
+        .also(SEED_ALPHA);
+    let Some(rs) = both(&case) else {
+        return;
+    };
+    assert_eq!(rs.code(0), Some(0));
+    rs.expect_line(
+        0,
+        "<db>: acme/alpha is excluded (GHA2DB_EXCLUDE_ORGS), skipping",
+    );
+    rs.expect_line(
+        0,
+        "<db>: skipped 1 repo(s) of excluded org(s) (GHA2DB_EXCLUDE_ORGS)",
+    );
+    rs.expect_line(
+        0,
+        "FetchCommitsMode=1: processing DB '<db>' (1 repos, threads 1, batch 1000)",
+    );
+    rs.expect_line(
+        0,
+        "Restoring orphan commits: processing DB '<db>' (1 repos, threads 1)",
+    );
+    rs.expect_no_prefix(0, "<db>/acme/alpha");
+    rs.expect_line(0, "<db>/org/repo: successfully restored 1 orphan commits");
+    assert_eq!(rs.commit_shas().len(), 4);
+    assert_eq!(
+        rs.query("select distinct dup_repo_name from gha_commits union select distinct dup_repo_name from gha_events where id < 0 union select distinct dup_repo_name from gha_commits_roles"),
+        vec![strs(&["org/repo"])]
+    );
+    // the stored event of the excluded owner's repository is left alone (no back-fix)
+    assert_eq!(
+        rs.column("select id::text from gha_events where dup_repo_name = 'acme/alpha'"),
+        strs(&["2001"])
+    );
+}
+
+/// The same data without the exclude list: `acme/alpha` is processed (what
+/// the case above would do if the list were ignored).
+#[test]
+fn exclude_orgs_no_commits_control() {
+    let case = Case::new("exclude_orgs_no_commits_control")
+        .debug()
+        .unordered()
+        .mode("1")
+        .orphan(WIDE_RANGE)
+        .process_commits()
+        .extra(&["acme/alpha"])
+        .also(SEED_ALPHA);
+    let Some(rs) = both(&case) else {
+        return;
+    };
+    assert_eq!(rs.code(0), Some(0));
+    rs.expect_no_prefix(0, "<db>: skipped ");
+    rs.expect_line(
+        0,
+        "Restoring orphan commits: processing DB '<db>' (2 repos, threads 1)",
+    );
+    rs.expect_line(0, "<db>/acme/alpha: successfully restored 4 orphan commits");
+    assert_eq!(
+        rs.count("select count(*) from gha_commits where dup_repo_name = 'acme/alpha'"),
+        4
+    );
+}
+
+/// The lists are per project: the owner `acme` is excluded by the first
+/// project only, so `acme/alpha` is still pulled (once) and gets its commits
+/// in the second project's database - but nothing in the first one.
+#[test]
+fn exclude_orgs_two_projects() {
+    let case = Case::new("exclude_orgs_two_projects")
+        .yaml(EXCLUDE_ACME_TWO_YAML)
+        .also("insert into gha_repos(id, name, org_id, org_login) values (102, 'acme/alpha', 20, 'acme');")
+        .db2(vec![SEED_REPO, SEED_ACTORS, SEED_ALPHA, "insert into gha_events(id, type, actor_id, repo_id, created_at, org_id, dup_actor_login, dup_repo_name) values (2002, 'PushEvent', 1, 100, '2020-01-04 01:00:00', 10, 'alice', 'org/repo');"])
+        .process_repos()
+        .debug()
+        .unordered()
+        .orphan(WIDE_RANGE)
+        .extra(&["acme/alpha"]);
+    let Some(rs) = both(&case) else {
+        return;
+    };
+    assert_eq!(rs.code(0), Some(0));
+    rs.expect_line(
+        0,
+        "repos: map[acme:map[acme/alpha:{}] org:map[org/repo:{}]]",
+    );
+    rs.expect_line(
+        0,
+        "repoDBs: map[<db2>:map[acme/alpha:{} org/repo:{}] <db>:map[org/repo:{}]]",
+    );
+    rs.expect_line(
+        0,
+        "<db>: acme/alpha is excluded (GHA2DB_EXCLUDE_ORGS), skipping",
+    );
+    rs.expect_line(
+        0,
+        "<db>: skipped 1 repo(s) of excluded org(s) (GHA2DB_EXCLUDE_ORGS)",
+    );
+    rs.expect_no_prefix(0, "<db2>: ");
+    assert_eq!(rs.count_prefix(0, "Pulled acme/alpha"), 1);
+    rs.expect_line(0, "Successfully processed 2/2 repos");
+    rs.expect_line(
+        0,
+        "Restoring orphan commits: processing DB '<db>' (1 repos, threads 1)",
+    );
+    rs.expect_line(
+        0,
+        "Restoring orphan commits: processing DB '<db2>' (2 repos, threads 1)",
+    );
+    rs.expect_no_prefix(0, "<db>/acme/alpha");
+    rs.expect_line(
+        0,
+        "<db2>/acme/alpha: successfully restored 4 orphan commits",
+    );
+    assert_eq!(
+        rs.column("select distinct dup_repo_name from gha_commits order by 1"),
+        strs(&["org/repo"])
+    );
+    assert_eq!(
+        rs.query2("select dup_repo_name, count(*)::text from gha_commits group by 1 order by 1"),
+        vec![strs(&["acme/alpha", "4"]), strs(&["org/repo", "4"])]
+    );
+}
+
+/// The archive organization shape: the repository moved from `org/repo` to
+/// `arch/renamed` (the current name, the one with the newest native event)
+/// and the project excludes the owner `arch`. The commits of the historical
+/// clone would be attributed to a name of the excluded owner, so the clone is
+/// skipped - whether a clone of the current name is absent (run 0) or still
+/// there from the time before the exclusion (run 1).
+#[test]
+fn exclude_orgs_orphan_alias() {
+    let case = Case::new("exclude_orgs_orphan_alias")
+        .yaml(EXCLUDE_ARCH_YAML)
+        .debug()
+        .orphan(WIDE_RANGE)
+        .steps(vec![
+            Step::Run(Vec::new()),
+            Step::Shell("git clone -q {dir}/orig/org_repo {dir}/repos/arch/renamed"),
+            Step::Run(Vec::new()),
+        ])
+        .also(SEED_MOVED_TO_ARCH);
+    let Some(rs) = both(&case) else {
+        return;
+    };
+    for run in 0..2 {
+        assert_eq!(rs.code(run), Some(0));
+        rs.expect_line(
+            run,
+            "<db>: arch/renamed is excluded (GHA2DB_EXCLUDE_ORGS), skipping",
+        );
+        rs.expect_line(
+            run,
+            "<db>: skipped 1 repo(s) of excluded org(s) (GHA2DB_EXCLUDE_ORGS)",
+        );
+        rs.expect_line(
+            run,
+            "Restoring orphan commits: processing DB '<db>' (1 repos, threads 1)",
+        );
+        rs.expect_line(
+            run,
+            "<db>/org/repo: historical alias of arch/renamed which is excluded (GHA2DB_EXCLUDE_ORGS), skipping",
+        );
+        rs.expect_line(
+            run,
+            "Restoring orphan commits: DB '<db>': skipped 1 historical alias clone(s) of repo(s) of excluded org(s) (GHA2DB_EXCLUDE_ORGS)",
+        );
+        rs.expect_no_line(
+            run,
+            "Restoring orphan commits: DB '<db>': skipped 1 historical alias clone(s)",
+        );
+        rs.expect_no_prefix(
+            run,
+            "Restoring orphan commits: DB '<db>': skipped 1 historical alias clone(s) of excluded repo(s)",
+        );
+        rs.expect_no_prefix(run, "<db>/org/repo: attributing restored commits");
+        rs.expect_no_prefix(run, "<db>/org/repo: found ");
+        rs.expect_line(
+            run,
+            "Finished DB '<db>': processed 0 repos, checked 0 commits, restored 0",
+        );
+    }
+    assert_eq!(rs.count("select count(*) from gha_commits"), 0);
+    assert_eq!(rs.count("select count(*) from gha_events where id < 0"), 0);
+}
+
+/// The same data without the exclude list: the historical clone's commits go
+/// to the current name in the other organization (what the case above would
+/// do if the list were ignored).
+#[test]
+fn exclude_orgs_orphan_alias_control() {
+    let case = Case::new("exclude_orgs_orphan_alias_control")
+        .debug()
+        .orphan(WIDE_RANGE)
+        .also(SEED_MOVED_TO_ARCH);
+    let Some(rs) = both(&case) else {
+        return;
+    };
+    assert_eq!(rs.code(0), Some(0));
+    rs.expect_no_prefix(0, "<db>: skipped ");
+    // the current name has no clone here; no alias clone is skipped
+    rs.expect_line(
+        0,
+        "Restoring orphan commits: DB '<db>': skipped 1 repo(s) without a clone",
+    );
+    rs.expect_no_prefix(
+        0,
+        "Restoring orphan commits: DB '<db>': skipped 1 historical alias",
+    );
+    rs.expect_line(
+        0,
+        "<db>/org/repo: attributing restored commits to arch/renamed (current name)",
+    );
+    assert_eq!(
+        rs.column("select distinct dup_repo_name from gha_commits"),
+        strs(&["arch/renamed"])
+    );
+}
+
+/// The current name is on both lists: the names list is checked first, so the
+/// skipped clone is counted (and explained) as an excluded name.
+#[test]
+fn exclude_orgs_orphan_alias_both_lists() {
+    let case = Case::new("exclude_orgs_orphan_alias_both_lists")
+        .yaml(EXCLUDE_ARCH_BOTH_YAML)
+        .debug()
+        .orphan(WIDE_RANGE)
+        .also(SEED_MOVED_TO_ARCH);
+    let Some(rs) = both(&case) else {
+        return;
+    };
+    assert_eq!(rs.code(0), Some(0));
+    rs.expect_line(
+        0,
+        "<db>: arch/renamed is excluded (GHA2DB_EXCLUDE_REPOS), skipping",
+    );
+    rs.expect_line(0, "<db>: skipped 1 excluded repo(s) (GHA2DB_EXCLUDE_REPOS)");
+    rs.expect_line(
+        0,
+        "<db>/org/repo: historical alias of arch/renamed which is excluded (GHA2DB_EXCLUDE_REPOS), skipping",
+    );
+    rs.expect_line(
+        0,
+        "Restoring orphan commits: DB '<db>': skipped 1 historical alias clone(s) of excluded repo(s) (GHA2DB_EXCLUDE_REPOS)",
+    );
+    for l in rs.lines(0) {
+        assert!(!l.contains("GHA2DB_EXCLUDE_ORGS"), "unexpected line: {l}");
+    }
+    assert_eq!(rs.count("select count(*) from gha_commits"), 0);
+}
+
+/// The exclusion of an owner the repository once had does not touch the
+/// current name: the project excludes the owner `arch`, here the owner of a
+/// historical name (the newest native event names `org/repo`), so `org/repo`
+/// is restored under its own name.
+#[test]
+fn exclude_orgs_historical_name() {
+    let case = Case::new("exclude_orgs_historical_name")
+        .yaml(EXCLUDE_ARCH_YAML)
+        .debug()
+        .orphan(WIDE_RANGE)
+        .steps(vec![
+            Step::Shell("git clone -q {dir}/orig/org_repo {dir}/repos/arch/renamed"),
+            Step::Run(Vec::new()),
+        ])
+        .also("insert into gha_repos(id, name, org_id, org_login) values (100, 'arch/renamed', 30, 'arch');
+insert into gha_events(id, type, actor_id, repo_id, created_at, org_id, dup_actor_login, dup_repo_name) values (3001, 'PushEvent', 1, 100, '2020-01-02 01:00:00', 30, 'alice', 'arch/renamed');");
+    let Some(rs) = both(&case) else {
+        return;
+    };
+    assert_eq!(rs.code(0), Some(0));
+    rs.expect_line(
+        0,
+        "<db>: arch/renamed is excluded (GHA2DB_EXCLUDE_ORGS), skipping",
+    );
+    rs.expect_line(
+        0,
+        "Restoring orphan commits: processing DB '<db>' (1 repos, threads 1)",
+    );
+    rs.expect_no_prefix(0, "Restoring orphan commits: DB '<db>': skipped ");
+    rs.expect_no_prefix(0, "<db>/arch/renamed");
+    rs.expect_line(0, "<db>/org/repo: successfully restored 4 orphan commits");
+    assert_eq!(
+        rs.column("select distinct dup_repo_name from gha_commits"),
+        strs(&["org/repo"])
+    );
+}
+
+/// Every repository of the only database belongs to an excluded owner:
+/// nothing to do, the same fatal error as with an empty `gha_repos`.
+#[test]
+fn exclude_orgs_all_excluded() {
+    let case = Case::new("exclude_orgs_all_excluded")
+        .process_repos()
+        .env("GHA2DB_EXCLUDE_ORGS", "org");
+    let Some(rs) = both(&case) else {
+        return;
+    };
+    assert_eq!(rs.code(0), Some(2));
+    assert_eq!(rs.error(0).as_deref(), Some("No repos to process"));
+    rs.expect_line(
+        0,
+        "<db>: skipped 1 repo(s) of excluded org(s) (GHA2DB_EXCLUDE_ORGS)",
+    );
+}

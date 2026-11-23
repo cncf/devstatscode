@@ -15,6 +15,7 @@ use chrono::{DateTime, FixedOffset, TimeZone, Utc};
 
 use devstatscode::consts::{HIDE_CFG_FILE, LOCAL_GIT_SCRIPTS};
 use devstatscode::error::go_io_error_string;
+use devstatscode::gha::repo_excluded_by;
 use devstatscode::pg::api::trunc_to_bytes;
 use devstatscode::pg::value::{go_quote, go_time_string};
 use devstatscode::pg::{pg_conn_db_shared, PgConn, PgError, PgTx, SqlArg};
@@ -1700,11 +1701,14 @@ fn parse_trailers(ctx: &Ctx, msg: &str) -> Vec<trailers::Trailer> {
 /// `gha_commits` row. DBs are processed sequentially;
 /// repos inside a DB in parallel up to NCPUs. `excludes`: database -> the
 /// repositories its project excludes (`GHA2DB_EXCLUDE_REPOS`, see `get_repos`).
+/// `exclude_orgs`: database -> the repository owners its project excludes
+/// (`GHA2DB_EXCLUDE_ORGS`, see `get_repos`).
 pub fn restore_orphan_commits(
     ctx: &mut Ctx,
     dbs: &BTreeMap<String, String>,
     repo_dbs: &BTreeMap<String, BTreeSet<String>>,
     excludes: &BTreeMap<String, BTreeMap<String, bool>>,
+    exclude_orgs: &BTreeMap<String, BTreeMap<String, bool>>,
 ) {
     if !ctx.restore_orphan_commits {
         return;
@@ -1790,6 +1794,7 @@ pub fn restore_orphan_commits(
         let mut work: Vec<(String, String)> = Vec::with_capacity(repos.len());
         let mut n_aliases_skipped = 0usize;
         let mut n_aliases_excluded = 0usize;
+        let mut n_aliases_org_excluded = 0usize;
         let mut n_not_cloned = 0usize;
         for repo in &repos {
             let name = aliases.get(repo).cloned().unwrap_or_else(|| repo.clone());
@@ -1799,6 +1804,17 @@ pub fn restore_orphan_commits(
                 n_aliases_excluded += 1;
                 if ctx_ro.debug > 0 {
                     printf!("{db}/{repo}: historical alias of {name} which is excluded (GHA2DB_EXCLUDE_REPOS), skipping\n");
+                }
+                continue;
+            }
+            if name != *repo
+                && exclude_orgs
+                    .get(db)
+                    .is_some_and(|orgs| !repo_excluded_by(&BTreeMap::new(), orgs, &name).is_empty())
+            {
+                n_aliases_org_excluded += 1;
+                if ctx_ro.debug > 0 {
+                    printf!("{db}/{repo}: historical alias of {name} which is excluded (GHA2DB_EXCLUDE_ORGS), skipping\n");
                 }
                 continue;
             }
@@ -1831,6 +1847,11 @@ pub fn restore_orphan_commits(
         if n_aliases_excluded > 0 {
             printf!(
                 "Restoring orphan commits: DB '{db}': skipped {n_aliases_excluded} historical alias clone(s) of excluded repo(s) (GHA2DB_EXCLUDE_REPOS)\n"
+            );
+        }
+        if n_aliases_org_excluded > 0 {
+            printf!(
+                "Restoring orphan commits: DB '{db}': skipped {n_aliases_org_excluded} historical alias clone(s) of repo(s) of excluded org(s) (GHA2DB_EXCLUDE_ORGS)\n"
             );
         }
         if n_not_cloned > 0 {

@@ -98,7 +98,8 @@ pub struct RepoHeartbeat {
     /// heartbeat failed: treated as active in every pass
     pub unknown: bool,
     pub archived: bool,
-    /// GitHub's current name is in the project's `GHA2DB_EXCLUDE_REPOS`: no pass processes it
+    /// GitHub's current name is in the project's `GHA2DB_EXCLUDE_REPOS` (or its owner in
+    /// `GHA2DB_EXCLUDE_ORGS`): no pass processes it
     pub excluded: bool,
     /// not found: the GraphQL error type (NOT_FOUND, FORBIDDEN, ...)
     pub reason: String,
@@ -748,8 +749,6 @@ fn run_heartbeat(scope: &mut RepoScope, ctx: &mut Ctx, c: &PgConn, recent_dt: Da
 pub struct ProjectRules {
     /// `command_line`: what the project's gha2db ingests today
     pub filter: ProjectFilter,
-    /// `hist_command_line`: the biggest scope the project ever had
-    pub hist: ProjectFilter,
 }
 
 static RULES: OnceLock<ProjectRules> = OnceLock::new();
@@ -761,16 +760,18 @@ pub fn get_project_rules(ctx: &Ctx) -> &'static ProjectRules {
         let (projects, path) = read_projects_if_present(ctx);
         ProjectRules {
             filter: new_project_filter(ctx, projects.as_ref(), &ctx.pg_db, &path, false),
-            hist: new_project_filter(ctx, projects.as_ref(), &ctx.pg_db, &path, true),
         }
     })
 }
 
 impl ProjectRules {
-    /// Go `projectRules.covers`: does the project track the name: today or in
-    /// its historical scope.
+    /// Go `projectRules.covers`: does the project track the name today
+    /// (`command_line`). A name that is only inside the historical scope
+    /// (`hist_command_line`) does not count: the project does not follow that
+    /// repository any more, so its rename is nothing to warn about (an
+    /// archived project in a union database, an organization the project left).
     fn covers(&self, name: &str) -> bool {
-        self.filter.repo_hit(name) || self.hist.repo_hit(name)
+        self.filter.repo_hit(name)
     }
 
     /// Go `projectRules.formerName`: a former name of the repository that the
@@ -798,9 +799,10 @@ impl ProjectRules {
 /// of the current name are added the way the event writer adds them and the
 /// name replaces the database one in the scope (each stored event then gets
 /// the name of its time, see `repo_name_at`). A repository whose current name
-/// is in the project's `GHA2DB_EXCLUDE_REPOS` is skipped by every pass. A
-/// current name outside the project's rules while a former name of the
-/// repository is inside gets the warning: once per run, because the
+/// is in the project's `GHA2DB_EXCLUDE_REPOS`, or whose current owner is in
+/// its `GHA2DB_EXCLUDE_ORGS`, is skipped by every pass. A current name
+/// outside the project's rules while a former name of the repository is
+/// inside today's rules gets the warning: once per run, because the
 /// heartbeat is evaluated once per process. Returns the log lines.
 fn follow_renames(scope: &mut RepoScope, ctx: &Ctx, c: &PgConn) -> Vec<String> {
     let rules = get_project_rules(ctx);
@@ -820,7 +822,8 @@ fn follow_renames(scope: &mut RepoScope, ctx: &Ctx, c: &PgConn) -> Vec<String> {
             continue;
         }
         let current = hb.name_with_owner.clone();
-        if rules.filter.repo_excluded(&current) {
+        let by = rules.filter.repo_excluded_by(&current);
+        if !by.is_empty() {
             if let Some(entry) = scope
                 .heartbeat
                 .as_mut()
@@ -830,8 +833,8 @@ fn follow_renames(scope: &mut RepoScope, ctx: &Ctx, c: &PgConn) -> Vec<String> {
             }
             if ctx.debug > 0 {
                 lines.push(format!(
-                    "{}: {} is excluded by project '{}' (GHA2DB_EXCLUDE_REPOS), skipping\n",
-                    org_repo, current, rules.filter.name
+                    "{}: {} is excluded by project '{}' ({}), skipping\n",
+                    org_repo, current, rules.filter.name, by
                 ));
             }
             continue;
@@ -1484,6 +1487,7 @@ mod tests {
             let names = [
                 "ENV_SET",
                 "GHA2DB_EXCLUDE_REPOS",
+                "GHA2DB_EXCLUDE_ORGS",
                 "GHA2DB_EXACT",
                 "GHA2DB_PROJECT",
             ];
@@ -1507,14 +1511,13 @@ mod tests {
     }
 
     /// Go `testRules`: project rules like `get_project_rules` builds them
-    /// (`command_line` and `hist_command_line` filters of project `proj`).
+    /// (the `command_line` filter of project `proj`).
     fn test_rules(project_yaml: &str) -> ProjectRules {
         let yaml = format!("projects:\n  proj:\n    psql_db: proj\n{project_yaml}");
         let projects: AllProjects = yde::unmarshal(yaml.as_bytes()).expect("test projects.yaml");
         let ctx = Ctx::default();
         ProjectRules {
             filter: new_project_filter(&ctx, Some(&projects), "proj", "p.yaml", false),
-            hist: new_project_filter(&ctx, Some(&projects), "proj", "p.yaml", true),
         }
     }
 
@@ -1697,29 +1700,31 @@ mod tests {
     #[test]
     fn project_rules_former_name() {
         let _guard = EnvGuard::new();
-        // today's rules: the new organization; historical rules: also the names the repositories had before
+        // today's rules: the new organization; historical rules: also the names the repositories had before.
+        // Only today's rules count: a repository the project followed long ago is not followed any more
         let rules = test_rules(
-            "    command_line: ['neworg']\n    hist_command_line: ['neworg,oldorg/repo,oldorg/other']\n    env: {GHA2DB_EXCLUDE_REPOS: 'neworg/excluded,oldorg/other'}\n",
+            "    command_line: ['neworg,badorg']\n    hist_command_line: ['neworg,badorg,oldorg/repo,oldorg/other']\n    env: {GHA2DB_EXCLUDE_REPOS: 'neworg/excluded,oldorg/other', GHA2DB_EXCLUDE_ORGS: 'badorg'}\n",
         );
-        assert!(rules.filter.active() && rules.hist.active() && rules.hist.hist_rules);
+        assert!(rules.filter.active() && !rules.filter.hist_rules);
         for (name, exp) in [
             ("neworg/repo", true),     // today's rules
-            ("oldorg/repo", true),     // historical rules only
+            ("oldorg/repo", false),    // historical rules only
             ("oldorg/unknown", false), // neither
             ("elsewhere/repo", false),
             ("neworg/excluded", false), // excluded names are never tracked
             ("oldorg/other", false),
+            ("badorg/repo", false), // an excluded owner is never tracked, although today's rules list the org
             ("", false),
         ] {
             assert_eq!(rules.covers(name), exp, "covers({name:?})");
         }
-        let cases: [(&str, &str, &str, &[&str], &str); 9] = [
+        let cases: [(&str, &str, &str, &[&str], &str); 13] = [
             (
                 "renamed now, the database name is tracked",
-                "oldorg/repo",
+                "neworg/was",
                 "elsewhere/repo",
-                &["oldorg/repo"],
-                "oldorg/repo",
+                &["neworg/was"],
+                "neworg/was",
             ),
             (
                 "renamed now, the database name is tracked (no gha_repos names needed)",
@@ -1732,15 +1737,15 @@ mod tests {
                 "renamed now, another former name is tracked",
                 "third/repo",
                 "elsewhere/repo",
-                &["third/repo", "oldorg/repo", "elsewhere/repo"],
-                "oldorg/repo",
+                &["third/repo", "neworg/was", "elsewhere/repo"],
+                "neworg/was",
             ),
             (
                 "renamed earlier (same name now), a former name is tracked",
                 "elsewhere/repo",
                 "elsewhere/repo",
-                &["elsewhere/repo", "oldorg/repo"],
-                "oldorg/repo",
+                &["elsewhere/repo", "neworg/was"],
+                "neworg/was",
             ),
             (
                 "several tracked former names: the alphabetically first",
@@ -1764,6 +1769,34 @@ mod tests {
                 "",
             ),
             (
+                "only a former name of an excluded owner",
+                "badorg/repo",
+                "elsewhere/repo",
+                &["badorg/repo", "badorg/other"],
+                "",
+            ),
+            (
+                "the database name is only in the historical rules",
+                "oldorg/repo",
+                "elsewhere/repo",
+                &["oldorg/repo"],
+                "",
+            ),
+            (
+                "a former name is only in the historical rules",
+                "third/repo",
+                "elsewhere/repo",
+                &["third/repo", "oldorg/repo", "elsewhere/repo"],
+                "",
+            ),
+            (
+                "renamed earlier (same name now), the former name is only in the historical rules",
+                "elsewhere/repo",
+                "elsewhere/repo",
+                &["elsewhere/repo", "oldorg/repo"],
+                "",
+            ),
+            (
                 "the current name does not count as a former name",
                 "neworg/repo",
                 "neworg/repo",
@@ -1780,12 +1813,21 @@ mod tests {
             );
         }
 
-        // without `hist_command_line` the historical rules are today's rules
-        devstatscode::env::remove_var("GHA2DB_EXCLUDE_REPOS");
-        let rules = test_rules("    command_line: ['neworg']\n");
-        assert!(
-            !rules.hist.hist_rules && rules.covers("neworg/repo") && !rules.covers("oldorg/repo")
+        // the excluded owner: named by the setting that excludes it
+        assert_eq!(
+            rules.filter.repo_excluded_by("badorg/repo"),
+            "GHA2DB_EXCLUDE_ORGS"
         );
+        assert_eq!(
+            rules.filter.repo_excluded_by("neworg/excluded"),
+            "GHA2DB_EXCLUDE_REPOS"
+        );
+
+        // without `hist_command_line` nothing differs: today's rules
+        devstatscode::env::remove_var("GHA2DB_EXCLUDE_REPOS");
+        devstatscode::env::remove_var("GHA2DB_EXCLUDE_ORGS");
+        let rules = test_rules("    command_line: ['neworg']\n");
+        assert!(rules.covers("neworg/repo") && !rules.covers("oldorg/repo"));
         // a name outside the only rules is not tracked
         assert_eq!(
             rules.former_name("oldorg/repo", "elsewhere/repo", &strings(&["oldorg/repo"])),
@@ -1796,7 +1838,6 @@ mod tests {
         let ctx = Ctx::default();
         let none = ProjectRules {
             filter: new_project_filter(&ctx, None, "proj", "p.yaml", false),
-            hist: new_project_filter(&ctx, None, "proj", "p.yaml", true),
         };
         assert!(
             !none.filter.active()

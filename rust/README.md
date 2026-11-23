@@ -800,7 +800,8 @@ one collation-dependent case is ignored on non-glibc PostgreSQL servers.
     Scope: repositories in both `gha_repos`, narrowed by the target
     project's own `gha2db` ingestion rules read from `projects.yaml`
     (`command_line` org/repo lists or `regexp:` patterns, the project's
-    `GHA2DB_EXCLUDE_REPOS`, `GHA2DB_EXACT`, actors filter — `RepoHit` /
+    `GHA2DB_EXCLUDE_REPOS` and `GHA2DB_EXCLUDE_ORGS`, `GHA2DB_EXACT`, actors
+    filter — `RepoHit` /
     `ActorHit` on a fresh Ctx with the project's `env` applied unless
     `ENV_SET`; reported as the `filter:` header line and per-source
     `filtered out N event(s) …` lines). The filter is the shared
@@ -1173,6 +1174,31 @@ one collation-dependent case is ignored on non-glibc PostgreSQL servers.
     project in 2019. Tests: Go `TestProjectExcludeRepos`, Rust
     `project_exclude_repos_cases`, 11 `exclude_repos_*` compat cases (3 of
     them controls without a list).
+  * Excluded owners (2026-11-23, Go and Rust alike): `GHA2DB_EXCLUDE_ORGS` is
+    a comma separated list of repository owners (organizations or users);
+    every repository of a listed owner is excluded exactly like a repository
+    named in `GHA2DB_EXCLUDE_REPOS`, in the same tools (`gha2db`, `ghapi2db`,
+    `get_repos`, `reconcile_dbs`). The owner is the part of the full name
+    before the first `/`, compared exactly like the names (no trimming, case
+    sensitive); a pre-2015 name without an owner is never excluded by an
+    owner. The names list is checked first (`RepoExcludedBy` /
+    `repo_excluded_by` tells which setting excludes a name). It is meant for
+    the organizations a project moves its retired repositories to
+    (`<org>-archive`, `<org>-retired`) and for organizations outside the
+    project that took repositories over: one owner instead of a growing list
+    of names. Messages: `<db>: skipped N repo(s) of excluded org(s)
+    (GHA2DB_EXCLUDE_ORGS)` (debug: `<db>: <repo> is excluded
+    (GHA2DB_EXCLUDE_ORGS), skipping`), `Restoring orphan commits: DB '<db>':
+    skipped N historical alias clone(s) of repo(s) of excluded org(s)
+    (GHA2DB_EXCLUDE_ORGS)`, and the filter line of `reconcile_dbs` and
+    `ghapi2db` gets `, N excluded org(s)` after the excluded repositories
+    count (only when the list is not empty, so nothing changes without the
+    setting). Resolved per project like the names list
+    (`ProjectExcludeOrgs` / `project_exclude_orgs`). Stored data is not
+    touched. Tests: Go `TestRepoExcludedBy`, `TestProjectFilterExcludeOrgs`,
+    `TestProjectExcludeOrgs` and 12 more `TestRepoHit` cases, the Rust twins,
+    and compat cases: 4 `exclude_orgs_*` in `gha2db`, 12 in `get_repos`, 3 in
+    `ghapi2db`, 2 in `reconcile_dbs`.
   * Go⇄Rust tests: `cmd/get_repos/tests/compat.rs` — 155 scenarios, each on
     scratch databases (`full_structure.sql`, seeded `gha_repos`, actors with
     emails/names and two PushEvents with payloads) and a scratch directory
@@ -1367,15 +1393,21 @@ one collation-dependent case is ignored on non-glibc PostgreSQL servers.
     lookups of restored comments and reviews accept any name of the
     repository.
     **Project rules**: a repository whose current name is in the project's
-    `GHA2DB_EXCLUDE_REPOS` is skipped by every heartbeat-gated pass (also in
+    `GHA2DB_EXCLUDE_REPOS`, or whose current owner is in its
+    `GHA2DB_EXCLUDE_ORGS`, is skipped by every heartbeat-gated pass (also in
     date range mode). A current name outside the project's rules while a
-    former name of the same repository id is inside (`command_line` or
-    `hist_command_line`) prints, once per process = once per sync,
+    former name of the same repository id is inside today's rules
+    (`command_line`) prints, once per process = once per sync,
     `WARNING: repo OLD was renamed to NEW (id N) which is not tracked by
     project 'P': data is stored under the new name, update the project
     configuration` — on every sync until the configuration covers or excludes
-    NEW — and its feed is still written. A repository without any tracked
-    name stays silent with its feed skipped (bug 75). Without a heartbeat
+    NEW — and its feed is still written. A repository without any name
+    tracked today stays silent with its feed skipped (bug 75). Since
+    2026-11-23 a former name that is only inside `hist_command_line` does not
+    count: the project does not follow that repository any more (an archived
+    project in a union database, an organization the project left), so its
+    rename is nothing to act on — before, All CNCF and All CDF warned about
+    148 such repositories on every sync. Without a heartbeat
     (`REPO=`, the legacy scope, no token, a failed heartbeat) renames are not
     seen; the name by time still applies with the names the database knows.
   * Repository counters (2026-09-14, Go and Rust alike — gaps report P1-D): a
@@ -1657,7 +1689,8 @@ one collation-dependent case is ignored on non-glibc PostgreSQL servers.
     Same arguments (`date_from hour_from date_to hour_to [orgs [repos]]`,
     `today`/`now`, `regexp:` filters, comma lists with spaces), same knobs
     (`GHA2DB_ST`/`GHA2DB_NCPUS`, `GHA2DB_OLDFMT`, `GHA2DB_EXACT`,
-    `GHA2DB_EXCLUDE_REPOS`, `GHA2DB_ACTORS_FILTER`/`ALLOW`/`FORBID`,
+    `GHA2DB_EXCLUDE_REPOS`, `GHA2DB_EXCLUDE_ORGS`,
+    `GHA2DB_ACTORS_FILTER`/`ALLOW`/`FORBID`,
     `GHA2DB_JSON`, `GHA2DB_NODB`,
     `GHA2DB_HTTP_RETRY`, `GHA2DB_HTTP_TIMEOUT`, `GHA2DB_SKIP_DATES_YAML`,
     `GHA2DB_REFRESH_COMMIT_ROLES`, `GHA2DB_AFFILIATIONS_DB`, `GHA2DB_LOCAL`,

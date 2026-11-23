@@ -1358,7 +1358,8 @@ func parseTrailers(ctx *lib.Ctx, msg string) []trailer {
 // restoreOrphanCommits restores commits present in git but with no gha_commits row.
 // dbs are processed sequentially; repos inside a DB are processed in parallel up to NCPUs.
 // excludes: database --> the repositories its project excludes (GHA2DB_EXCLUDE_REPOS, see getRepos).
-func restoreOrphanCommits(ctx *lib.Ctx, dbs map[string]string, repoDBs map[string]map[string]struct{}, excludes map[string]map[string]bool) {
+// excludeOrgs: database --> the repository owners its project excludes (GHA2DB_EXCLUDE_ORGS, see getRepos).
+func restoreOrphanCommits(ctx *lib.Ctx, dbs map[string]string, repoDBs map[string]map[string]struct{}, excludes, excludeOrgs map[string]map[string]bool) {
 	if !ctx.RestoreOrphanCommits {
 		return
 	}
@@ -1441,6 +1442,7 @@ func restoreOrphanCommits(ctx *lib.Ctx, dbs map[string]string, repoDBs map[strin
 		work := make([]orphanRepoWork, 0, len(repos))
 		nAliasesSkipped := 0
 		nAliasesExcluded := 0
+		nAliasesOrgExcluded := 0
 		nNotCloned := 0
 		for _, repo := range repos {
 			name := repo
@@ -1454,6 +1456,13 @@ func restoreOrphanCommits(ctx *lib.Ctx, dbs map[string]string, repoDBs map[strin
 					nAliasesExcluded++
 					if ctx.Debug > 0 {
 						lib.Printf("%s/%s: historical alias of %s which is excluded (GHA2DB_EXCLUDE_REPOS), skipping\n", db, repo, name)
+					}
+					continue
+				}
+				if lib.RepoExcludedBy(nil, excludeOrgs[db], name) != "" {
+					nAliasesOrgExcluded++
+					if ctx.Debug > 0 {
+						lib.Printf("%s/%s: historical alias of %s which is excluded (GHA2DB_EXCLUDE_ORGS), skipping\n", db, repo, name)
 					}
 					continue
 				}
@@ -1482,6 +1491,9 @@ func restoreOrphanCommits(ctx *lib.Ctx, dbs map[string]string, repoDBs map[strin
 		}
 		if nAliasesExcluded > 0 {
 			lib.Printf("Restoring orphan commits: DB '%s': skipped %d historical alias clone(s) of excluded repo(s) (GHA2DB_EXCLUDE_REPOS)\n", db, nAliasesExcluded)
+		}
+		if nAliasesOrgExcluded > 0 {
+			lib.Printf("Restoring orphan commits: DB '%s': skipped %d historical alias clone(s) of repo(s) of excluded org(s) (GHA2DB_EXCLUDE_ORGS)\n", db, nAliasesOrgExcluded)
 		}
 		if nNotCloned > 0 {
 			lib.Printf("Restoring orphan commits: DB '%s': skipped %d repo(s) without a clone\n", db, nNotCloned)

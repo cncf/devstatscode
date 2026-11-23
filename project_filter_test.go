@@ -233,6 +233,185 @@ func TestProjectFilter(t *testing.T) {
 	}
 }
 
+func TestProjectFilterExcludeOrgs(t *testing.T) {
+	preserveEnv(t, "ENV_SET", "GHA2DB_EXCLUDE_REPOS", "GHA2DB_EXCLUDE_ORGS", "GHA2DB_EXACT")
+	var ctx lib.Ctx
+	projects := &lib.AllProjects{
+		Projects: map[string]lib.Project{
+			// follows three orgs, excludes one of them (an archive org), one outside owner and one repository
+			"proj": {
+				PDB: "proj", CommandLine: []string{"neworg,neworg-archive,otherorg"},
+				Env: map[string]string{"GHA2DB_EXCLUDE_ORGS": "neworg-archive,someone", "GHA2DB_EXCLUDE_REPOS": "neworg/website"},
+			},
+			// regexp rules and one excluded owner
+			"plugins": {
+				PDB: "plugins", CommandLine: []string{"regexp:(?i)^(fluent|.+\\/fluentd?-plugin-.+)$"},
+				Env: map[string]string{"GHA2DB_EXCLUDE_ORGS": "forker"},
+			},
+			"plain": {PDB: "plain", CommandLine: []string{"neworg"}},
+		},
+	}
+
+	f := lib.NewProjectFilter(&ctx, projects, "proj", "p.yaml", false)
+	if f.Info() != "project 'proj': 3 org(s), any repo, 1 excluded repo(s), 2 excluded org(s), exact false, actors filter false" {
+		t.Errorf("proj filter info: %s", f.Info())
+	}
+	if os.Getenv("GHA2DB_EXCLUDE_ORGS") != "neworg-archive,someone" || len(f.Ctx.ExcludeOrgs) != 2 {
+		t.Errorf("project env not exported: '%s', %+v", os.Getenv("GHA2DB_EXCLUDE_ORGS"), f.Ctx.ExcludeOrgs)
+	}
+	// Every repository of an excluded owner is rejected, also when the project's rules list that org
+	if !f.Hit("neworg/repo", "a") || !f.Hit("otherorg/x", "a") || !f.RepoHit("neworg/repo") {
+		t.Errorf("proj filter should accept the repositories of its orgs")
+	}
+	if f.Hit("neworg-archive/repo", "a") || f.RepoHit("neworg-archive/other") || f.Hit("neworg/website", "a") || f.RepoHit("someone/dotfiles") {
+		t.Errorf("proj filter should reject excluded owners and excluded names")
+	}
+	// RepoExcluded / RepoExcludedBy: the names list first, then the owners list; exact names
+	excluded := map[string]string{
+		"neworg/repo":         "",
+		"neworg/website":      "GHA2DB_EXCLUDE_REPOS",
+		"neworg-archive/repo": "GHA2DB_EXCLUDE_ORGS",
+		"neworg-archive/a/b":  "GHA2DB_EXCLUDE_ORGS",
+		"someone/dotfiles":    "GHA2DB_EXCLUDE_ORGS",
+		"Someone/dotfiles":    "",
+		"neworg-archive":      "",
+		"elsewhere/repo":      "",
+		"":                    "",
+	}
+	for name, exp := range excluded {
+		if got := f.RepoExcludedBy(name); got != exp {
+			t.Errorf("RepoExcludedBy(%q) = %q, expected %q", name, got, exp)
+		}
+		if got := f.RepoExcluded(name); got != (exp != "") {
+			t.Errorf("RepoExcluded(%q) = %v, expected %v", name, got, exp != "")
+		}
+	}
+
+	// Regexp rules: an excluded owner is rejected although the name matches
+	_ = os.Unsetenv("GHA2DB_EXCLUDE_REPOS")
+	_ = os.Unsetenv("GHA2DB_EXCLUDE_ORGS")
+	f = lib.NewProjectFilter(&ctx, projects, "plugins", "p.yaml", false)
+	if f.Info() != "project 'plugins': org regexp '(?i)^(fluent|.+\\/fluentd?-plugin-.+)$', any repo, 0 excluded repo(s), 1 excluded org(s), exact false, actors filter false" {
+		t.Errorf("plugins filter info: %s", f.Info())
+	}
+	if !f.Hit("fluent/fluentd", "a") || !f.Hit("any/fluent-plugin-x", "a") || f.Hit("forker/fluent-plugin-x", "a") || f.Hit("any/other", "a") {
+		t.Errorf("plugins regexp filter with an excluded owner mismatch")
+	}
+	if f.RepoExcludedBy("forker/fluent-plugin-x") != "GHA2DB_EXCLUDE_ORGS" || f.RepoExcluded("any/fluent-plugin-x") {
+		t.Errorf("plugins RepoExcludedBy mismatch")
+	}
+
+	// Without the setting nothing changes: the info line has no org part
+	_ = os.Unsetenv("GHA2DB_EXCLUDE_ORGS")
+	f = lib.NewProjectFilter(&ctx, projects, "plain", "p.yaml", false)
+	if f.Info() != "project 'plain': 1 org(s), any repo, 0 excluded repo(s), exact false, actors filter false" || len(f.Ctx.ExcludeOrgs) != 0 {
+		t.Errorf("plain filter: %s, %+v", f.Info(), f.Ctx.ExcludeOrgs)
+	}
+	if f.RepoExcluded("neworg-archive/repo") || f.RepoExcludedBy("neworg/repo") != "" || !f.Hit("neworg/repo", "a") {
+		t.Errorf("plain filter excludes nothing")
+	}
+
+	// ENV_SET: the environment is already the project's, the project's env is not applied
+	_ = os.Setenv("ENV_SET", "1")
+	f = lib.NewProjectFilter(&ctx, projects, "proj", "p.yaml", false)
+	if len(f.Ctx.ExcludeOrgs) != 0 || !f.Hit("neworg-archive/repo", "a") || f.RepoExcluded("neworg-archive/repo") {
+		t.Errorf("project env applied despite ENV_SET")
+	}
+	// ... the environment's own list is used then
+	_ = os.Setenv("GHA2DB_EXCLUDE_ORGS", "otherorg")
+	f = lib.NewProjectFilter(&ctx, projects, "proj", "p.yaml", false)
+	if f.Hit("otherorg/x", "a") || !f.Hit("neworg-archive/repo", "a") || f.RepoExcludedBy("otherorg/x") != "GHA2DB_EXCLUDE_ORGS" {
+		t.Errorf("the environment's exclude orgs list is not used with ENV_SET")
+	}
+	_ = os.Unsetenv("ENV_SET")
+	_ = os.Unsetenv("GHA2DB_EXCLUDE_ORGS")
+
+	// No project: nothing is excluded
+	f = lib.NewProjectFilter(&ctx, nil, "proj", "p.yaml", false)
+	if f.RepoExcluded("neworg-archive/repo") || f.RepoExcludedBy("neworg-archive/repo") != "" {
+		t.Errorf("filter without projects excludes nothing")
+	}
+}
+
+func TestProjectExcludeOrgs(t *testing.T) {
+	preserveEnv(t, "ENV_SET", "GHA2DB_EXCLUDE_ORGS")
+	// The list of the environment, the way Ctx.Init() parses it
+	_ = os.Setenv("GHA2DB_EXCLUDE_ORGS", "envorg")
+	var ctx lib.Ctx
+	ctx.ExcludeOrgs = map[string]bool{"envorg": true}
+	set := func(names ...string) map[string]bool {
+		m := make(map[string]bool)
+		for _, name := range names {
+			m[name] = true
+		}
+		return m
+	}
+	var testCases = []struct {
+		name     string
+		env      map[string]string
+		envSet   bool
+		expected map[string]bool
+	}{
+		{
+			name:     "the project's list",
+			env:      map[string]string{"GHA2DB_EXCLUDE_ORGS": "openebs-archive,mayadata-io"},
+			expected: set("openebs-archive", "mayadata-io"),
+		},
+		{
+			name:     "one owner next to the names list",
+			env:      map[string]string{"GHA2DB_EXCLUDE_ORGS": "migtools", "GHA2DB_EXCLUDE_REPOS": "a/b"},
+			expected: set("migtools"),
+		},
+		{
+			name:     "empty items are dropped, names are not trimmed (like Ctx.Init)",
+			env:      map[string]string{"GHA2DB_EXCLUDE_ORGS": "a,,b, c,"},
+			expected: set("a", "b", " c"),
+		},
+		{
+			name:     "an empty project list wins over the environment",
+			env:      map[string]string{"GHA2DB_EXCLUDE_ORGS": ""},
+			expected: set(),
+		},
+		{
+			name:     "no project env: the environment",
+			expected: set("envorg"),
+		},
+		{
+			name:     "project env without the list: the environment",
+			env:      map[string]string{"GHA2DB_EXCLUDE_REPOS": "a/b"},
+			expected: set("envorg"),
+		},
+		{
+			name:     "ENV_SET: the environment already is the project's",
+			env:      map[string]string{"GHA2DB_EXCLUDE_ORGS": "openebs-archive"},
+			envSet:   true,
+			expected: set("envorg"),
+		},
+	}
+	for _, test := range testCases {
+		if test.envSet {
+			_ = os.Setenv("ENV_SET", "1")
+		} else {
+			_ = os.Unsetenv("ENV_SET")
+		}
+		project := lib.Project{PDB: "db", Env: test.env}
+		got := lib.ProjectExcludeOrgs(&ctx, &project)
+		if got == nil || !reflect.DeepEqual(got, test.expected) {
+			t.Errorf("%s: expected %+v, got %+v", test.name, test.expected, got)
+		}
+	}
+	_ = os.Unsetenv("ENV_SET")
+	// Neither the environment nor the context is changed (get_repos asks for many projects in one run)
+	if os.Getenv("GHA2DB_EXCLUDE_ORGS") != "envorg" || !reflect.DeepEqual(ctx.ExcludeOrgs, set("envorg")) {
+		t.Errorf("environment or context changed: '%s', %+v", os.Getenv("GHA2DB_EXCLUDE_ORGS"), ctx.ExcludeOrgs)
+	}
+	// No list anywhere: nothing is excluded
+	var empty lib.Ctx
+	if got := lib.ProjectExcludeOrgs(&empty, &lib.Project{}); len(got) != 0 {
+		t.Errorf("no list: expected nothing, got %+v", got)
+	}
+}
+
 func TestProjectExcludeRepos(t *testing.T) {
 	preserveEnv(t, "ENV_SET", "GHA2DB_EXCLUDE_REPOS")
 	// The list of the environment, the way Ctx.Init() parses it

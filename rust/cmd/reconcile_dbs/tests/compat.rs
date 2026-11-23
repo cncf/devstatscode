@@ -1686,6 +1686,46 @@ fn shared_mode_applies_the_shared_projects_own_rules() {
     assert_eq!(rs.event_ids(), [T1.id, E1.id, E2.id]);
 }
 
+/// The same with `GHA2DB_EXCLUDE_ORGS`: the shared project lists `org1` and
+/// `solo` but excludes the owner `solo`, so no event of a `solo` repository
+/// is pulled from any child (E6 from p2), the rest is copied as usual.
+#[test]
+fn shared_mode_applies_the_shared_projects_exclude_orgs() {
+    let yaml = leak(&SHARED_YAML.replace(
+        "  selfref:\n    name: Self\n    psql_db: {db:tgt}\n    shared_db: {db:tgt}\n    order: 5\n",
+        "  selfref:\n    name: Self\n    psql_db: {db:tgt}\n    shared_db: {db:tgt}\n    command_line: ['org1,solo']\n    env:\n      GHA2DB_EXCLUDE_ORGS: solo\n    order: 5\n",
+    ));
+    assert!(
+        yaml.contains("GHA2DB_EXCLUDE_ORGS"),
+        "selfref block not found in SHARED_YAML"
+    );
+    let Some(rs) = both(&shared_case("sharedexorgs").yaml(yaml)) else {
+        return;
+    };
+    assert_eq!(rs.code(), Some(0));
+    assert!(rs.has_line(
+        "reconcile_dbs: <dbs>_tgt: filter: project 'selfref': 2 org(s), any repo, 0 excluded repo(s), 1 excluded org(s), exact false, actors filter false"
+    ));
+    // p2: E6 (solo/repo4) is dropped, E3 and E7 (org1/repo2) are copied.
+    assert!(rs.has_line(&format!(
+        "{P2}: events: source-only 3 (native 3, orphan 0, artificial 0), target-only 0"
+    )));
+    assert!(rs.has_line(&format!(
+        "{P2}: filtered out 1 event(s) outside project 'selfref' org/repo/actor rules (native 1, orphan 0, artificial 0)"
+    )));
+    assert!(rs.has_line_starting(&format!("{P2}: copied 2 event(s), ")));
+    // p1: nothing of an excluded owner there.
+    assert!(!rs.has_line_starting(&format!("{P1}: filtered out ")));
+    assert!(rs.has_line_starting(&format!("{P1}: copied 2 event(s), ")));
+    assert!(rs.lines().iter().any(|l| {
+        l.starts_with("reconcile_dbs: <dbs>_tgt: 2 source(s), copied 4 event(s), ")
+            && l.ends_with(
+                ", filtered out 1 event(s), skipped 1 orphan event(s), taken over 0 commit(s)",
+            )
+    }));
+    assert_eq!(rs.event_ids(), [O2.id, T1.id, E1.id, E2.id, E3.id, E7.id]);
+}
+
 /// `GHA2DB_PROJECT` naming a child project does not switch the rules: the
 /// shared database is still filtered by its own project (`selfref`).
 #[test]
@@ -2119,6 +2159,95 @@ fn org_and_repo_lists_and_the_exclude_list_are_applied() {
     };
     assert_eq!(rs.code(), Some(0));
     assert!(rs.has_line(&filter_line("alpha", "1 org(s)", "any repo", 0, false)));
+    assert!(rs.has_line(&format!(
+        "{P}: filtered out 1 event(s) outside project 'alpha' org/repo/actor rules (native 1, orphan 0, artificial 0)"
+    )));
+    assert_eq!(rs.event_ids(), [O2.id, T1.id, E1.id, E2.id, E3.id, E7.id]);
+}
+
+/// `GHA2DB_EXCLUDE_ORGS` of the project's env: every event of a repository
+/// of an excluded owner stays out, also when the project's rules list that
+/// owner (source-only events: see `events_outside_the_project_org_list_are_not_copied`).
+#[test]
+fn excluded_orgs_are_applied() {
+    let exorgs_line = |repos: usize, orgs: usize| {
+        format!(
+            "reconcile_dbs: <dbs>_tgt: filter: project 'alpha': 2 org(s), any repo, {repos} excluded repo(s), {orgs} excluded org(s), exact false, actors filter false"
+        )
+    };
+    // Control: both owners are tracked, nothing is excluded: all but O1 (its commit is present) is copied.
+    let Some(rs) = both(&filter_case("filterexorgs0", "['org1,solo']", "")) else {
+        return;
+    };
+    assert_eq!(rs.code(), Some(0));
+    assert!(rs.has_line(&filter_line("alpha", "2 org(s)", "any repo", 0, false)));
+    assert!(!rs.has_line_starting(&format!("{P}: filtered out ")));
+    assert_eq!(
+        rs.event_ids(),
+        [O2.id, T1.id, E1.id, E2.id, E3.id, E6.id, E7.id]
+    );
+
+    // The owner `solo` is excluded: E6 (solo/repo4) is not copied.
+    let Some(rs) = both(&filter_case(
+        "filterexorgs1",
+        "['org1,solo']",
+        "    env:\n      GHA2DB_EXCLUDE_ORGS: solo\n",
+    )) else {
+        return;
+    };
+    assert_eq!(rs.code(), Some(0));
+    assert!(rs.has_line(&exorgs_line(0, 1)));
+    assert!(rs.has_line(&format!(
+        "{P}: filtered out 1 event(s) outside project 'alpha' org/repo/actor rules (native 1, orphan 0, artificial 0)"
+    )));
+    assert_eq!(rs.event_ids(), [O2.id, T1.id, E1.id, E2.id, E3.id, E7.id]);
+
+    // Both lists: org1/repo2 by name (E3, E7, O2) and `solo` by owner (E6); unknown owners are harmless.
+    let Some(rs) = both(&filter_case(
+        "filterexorgs2",
+        "['org1,solo']",
+        "    env:\n      GHA2DB_EXCLUDE_ORGS: solo,unknown\n      GHA2DB_EXCLUDE_REPOS: org1/repo2\n",
+    )) else {
+        return;
+    };
+    assert_eq!(rs.code(), Some(0));
+    assert!(rs.has_line(&exorgs_line(1, 2)));
+    assert!(rs.has_line(&format!(
+        "{P}: filtered out 4 event(s) outside project 'alpha' org/repo/actor rules (native 3, orphan 1, artificial 0)"
+    )));
+    assert_eq!(rs.event_ids(), [T1.id, E1.id, E2.id]);
+
+    // The project's own organization excluded: only E6 is left (the orphans are dropped before the commit check).
+    let Some(rs) = both(&filter_case(
+        "filterexorgs3",
+        "['org1,solo']",
+        "    env:\n      GHA2DB_EXCLUDE_ORGS: org1\n",
+    )) else {
+        return;
+    };
+    assert_eq!(rs.code(), Some(0));
+    assert!(rs.has_line(&exorgs_line(0, 1)));
+    assert!(rs.has_line(&format!(
+        "{P}: filtered out 5 event(s) outside project 'alpha' org/repo/actor rules (native 3, orphan 2, artificial 0)"
+    )));
+    assert!(!rs.has_line_starting(&format!("{P}: skipped ")));
+    assert_eq!(rs.event_ids(), [T1.id, E1.id, E6.id]);
+
+    // ... unless ENV_SET says the environment was prepared already (by `devstats`):
+    // the list of the environment is used, the project's one is not consulted.
+    let Some(rs) = both(
+        &filter_case(
+            "filterexorgs4",
+            "['org1,solo']",
+            "    env:\n      GHA2DB_EXCLUDE_ORGS: org1\n",
+        )
+        .env("ENV_SET", "1")
+        .env("GHA2DB_EXCLUDE_ORGS", "solo"),
+    ) else {
+        return;
+    };
+    assert_eq!(rs.code(), Some(0));
+    assert!(rs.has_line(&exorgs_line(0, 1)));
     assert!(rs.has_line(&format!(
         "{P}: filtered out 1 event(s) outside project 'alpha' org/repo/actor rules (native 1, orphan 0, artificial 0)"
     )));

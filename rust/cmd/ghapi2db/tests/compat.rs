@@ -8197,6 +8197,102 @@ fn repo_events_apply_the_project_org_repo_rules() {
     });
 }
 
+/// `GHA2DB_EXCLUDE_ORGS` in the project's `env`: the feed of a repository of
+/// an excluded owner is not fetched although the project's rules list that
+/// organization, and an event recorded under a name of an excluded owner
+/// found in another feed is not written.
+#[test]
+fn repo_events_apply_the_project_exclude_orgs() {
+    let sides = check(
+        Case::new("fe_filter_orgs", Pass::RepoEvents)
+            .env("GHA2DB_DEBUG", "1")
+            // two repos in the legacy scope: Go walks a map (order-free output)
+            .unordered()
+            .loose("Unique repos: ")
+            .projects_yaml(&feed_filter_yaml(
+                "['org,arch']",
+                "    env:\n      GHA2DB_EXCLUDE_ORGS: arch,unknown\n",
+            ))
+            .seed(&seed_repo(502, "arch/repo2", None))
+            .seed(&seed_event(
+                1002,
+                "IssuesEvent",
+                "arch/repo2",
+                502,
+                (11, "alice"),
+                "2020-02-02T10:00:00Z",
+            ))
+            .setup(|gh| {
+                // org/repo's feed also carries an event recorded under a name of the excluded owner
+                let mut page = feed_mixed_page();
+                page.as_array_mut().unwrap().insert(
+                    0,
+                    feed_event(
+                        9000007,
+                        "WatchEvent",
+                        (REPO_ID, "arch/repo"),
+                        (12, "bob"),
+                        "2020-05-03T10:06:00Z",
+                        json!({"action": "started"}),
+                    ),
+                );
+                gh.get_ok(&feed_page_path(REPO, 1), &page);
+                // arch/repo2's own feed must not be asked for at all
+                gh.get_ok(
+                    &feed_page_path("arch/repo2", 1),
+                    &feed_watch_events(
+                        (502, "arch/repo2"),
+                        9300001,
+                        3,
+                        "2020-05-03T10:00:00Z",
+                        None,
+                    ),
+                );
+            }),
+    );
+    both(&sides, |s| {
+        s.expect_line(
+            0,
+            "ghapi2db repo events: filter: project 'test': 2 org(s), any repo, 0 excluded repo(s), 2 excluded org(s), exact false, actors filter false",
+        );
+        s.expect_line(
+            0,
+            "ghapi2db repo events: arch/repo2: outside project 'test' org/repo rules, skipping the feed",
+        );
+        s.expect_line(
+            0,
+            "ghapi2db repo events: org/repo: WatchEvent 9000007 by bob is outside project 'test' org/repo/actor rules, skipping",
+        );
+        s.expect_line(
+            0,
+            "ghapi2db repo events: processed 2 repos, 1 pages, checked 7, restored 6",
+        );
+        s.expect_line(0, FEED_MIXED_TYPES);
+        s.expect_line(
+            0,
+            "ghapi2db repo events: filtered out 1 repo(s) and 1 event(s) outside project 'test' org/repo/actor rules",
+        );
+        assert_eq!(
+            s.column("select id::text from gha_events where id >= 9000000 order by id"),
+            vec![
+                "9000001".to_string(),
+                "9000002".to_string(),
+                "9000003".to_string(),
+                "9000004".to_string(),
+                "9000005".to_string(),
+                "9000006".to_string()
+            ]
+        );
+        let reqs = s.requests();
+        assert!(!reqs.iter().any(|r| r.contains("/repos/arch/")), "{reqs:?}");
+        assert!(
+            reqs.iter()
+                .any(|r| r.starts_with("GET /repos/org/repo/events?page=1&")),
+            "{reqs:?}"
+        );
+    });
+}
+
 /// The project's `env` (exclude list, actor rules) is applied like
 /// gha2db_sync does and the `regexp:` form matches the full name; nothing is
 /// filtered (and nothing said about it) when no enabled project owns the
@@ -10934,6 +11030,370 @@ fn rename_without_any_tracked_name_is_silent() {
             repo_rows(s),
             rows(&[
                 &["500", AWAY, "79", "elsewhere"],
+                &["500", "org/repo", "1", "org"]
+            ])
+        );
+    });
+}
+
+/// A repository whose current owner is in the project's
+/// `GHA2DB_EXCLUDE_ORGS` is skipped by every pass - moved into such an
+/// organization (the archive organization shape) or living there under its
+/// own name, also when the project's rules list that organization - without a
+/// warning and without a `gha_repos` row. The names list is checked first
+/// (`arch/both` is on both lists). Also by the passes the heartbeat does not
+/// gate (date range mode).
+#[test]
+fn rename_into_an_excluded_org_stops_every_pass() {
+    let yaml = feed_filter_yaml(
+        "['org,arch']",
+        "    env:\n      GHA2DB_EXCLUDE_ORGS: elsewhere,arch\n      GHA2DB_EXCLUDE_REPOS: arch/both\n",
+    );
+    let heartbeat = || {
+        Scripted::ok(&hb_response(&[
+            Ok(HbNode::new(503, "arch/both")
+                .issue(RECENT_TS)
+                .fork(RECENT_TS)),
+            Ok(HbNode::new(501, "arch/quiet")
+                .issue(RECENT_TS)
+                .fork(RECENT_TS)),
+            Ok(HbNode::new(502, "org/kept")
+                .issue(RECENT_TS)
+                .fork(RECENT_TS)),
+            Ok(HbNode::new(REPO_ID, AWAY)
+                .issue(RECENT_TS)
+                .fork(RECENT_TS)
+                .owner(79)),
+        ]))
+    };
+    let seed = format!(
+        "{}{}{}",
+        seed_repo(501, "arch/quiet", None),
+        seed_repo(502, "org/kept", None),
+        seed_repo(503, "arch/both", None)
+    );
+    let sides = check(
+        Case::new("rn_exorg", Pass::RepoEvents)
+            .all_repos()
+            .env("GHA2DB_DEBUG", "1")
+            .env("GHA2DB_GHAPISKIPFORKS", "")
+            .env("GHA2DB_GHAPISKIPREPOSTATS", "")
+            .projects_yaml(&yaml)
+            .seed(&seed)
+            .setup(move |gh| {
+                gql_route(gh, vec![heartbeat()]);
+                gh.get_ok(&feed_page_path("org/kept", 1), &json!([]));
+                gh.get_ok("/repos/org/kept/forks", &json!([]));
+            }),
+    );
+    both(&sides, |s| {
+        s.expect_line(
+            0,
+            "ghapi2db repo events: filter: project 'test': 2 org(s), any repo, 1 excluded repo(s), 2 excluded org(s), exact false, actors filter false",
+        );
+        s.expect_line(0, "org/repo: renamed to elsewhere/repo on GitHub");
+        s.expect_line(
+            0,
+            "org/repo: elsewhere/repo is excluded by project 'test' (GHA2DB_EXCLUDE_ORGS), skipping",
+        );
+        s.expect_line(
+            0,
+            "arch/quiet: arch/quiet is excluded by project 'test' (GHA2DB_EXCLUDE_ORGS), skipping",
+        );
+        s.expect_line(
+            0,
+            "arch/both: arch/both is excluded by project 'test' (GHA2DB_EXCLUDE_REPOS), skipping",
+        );
+        s.expect_no_prefix(0, "WARNING: repo ");
+        s.expect_line(
+            0,
+            &heartbeat_line(
+                4,
+                1,
+                "4 found, 0 not found, 0 moved, 0 unknown, 0 archived",
+                [0, 4, 0, 4, 0, 0],
+            ),
+        );
+        s.expect_line(
+            0,
+            "ghapi2db repo events: processing 1 repos (heartbeat: 3 skipped), recent date: <recent>",
+        );
+        s.expect_line(
+            0,
+            "ghapi2db forks restore: processing 1 repos (heartbeat: 3 skipped), recent date: <recent>",
+        );
+        s.expect_line(
+            0,
+            "ghapi2db repo stats: processing 1 repos (heartbeat: 3 skipped)",
+        );
+        // nothing was written for the repositories of the excluded owners
+        assert_eq!(
+            repo_rows(s),
+            rows(&[
+                &["500", "org/repo", "1", "org"],
+                &["501", "arch/quiet", "1", "org"],
+                &["502", "org/kept", "1", "org"],
+                &["503", "arch/both", "1", "org"]
+            ])
+        );
+        assert!(org_rows(s).is_empty());
+        let reqs = s.requests();
+        assert!(
+            !reqs.iter().any(|r| r.contains("/repos/org/repo/")
+                || r.contains("/repos/arch/")
+                || r.contains("/repos/elsewhere/")),
+            "{reqs:?}"
+        );
+        assert!(
+            reqs.iter()
+                .any(|r| r.starts_with("GET /repos/org/kept/forks?")),
+            "{reqs:?}"
+        );
+    });
+
+    // Date range mode: the issue events pass is not gated by the heartbeat, the repositories of the
+    // excluded owners stay out all the same (the heartbeat of the feed pass is known).
+    let sides = check(
+        Case::new("rn_exorg_dt", Pass::RepoEvents)
+            .all_repos()
+            .env("GHA2DB_GHAPISKIPEVENTS", "")
+            .env("DTFROM", "2020-01-01 00:00:00")
+            .projects_yaml(&yaml)
+            .seed(&seed)
+            .setup(move |gh| {
+                gql_route(gh, vec![heartbeat()]);
+                gh.get_ok(&feed_page_path("org/kept", 1), &json!([]));
+                gh.get_ok(&events_path("org/kept"), &json!([]));
+            }),
+    );
+    both(&sides, |s| {
+        s.expect_line(0, "ghapi2db.go: Processing 1 repos - GHAPI Events part");
+        let reqs = s.requests();
+        assert!(
+            reqs.iter()
+                .any(|r| r.starts_with("GET /repos/org/kept/issues/events?")),
+            "{reqs:?}"
+        );
+        assert!(
+            !reqs.iter().any(|r| r.contains("/repos/org/repo/")
+                || r.contains("/repos/arch/")
+                || r.contains("/repos/elsewhere/")),
+            "{reqs:?}"
+        );
+    });
+}
+
+/// The former name of the renamed repository is only inside the project's
+/// historical scope (`hist_command_line`): the project does not follow that
+/// repository any more, so the rename is followed without a warning - on
+/// every run - and its feed stays unwritten, like for a repository no name of
+/// which was ever tracked.
+#[test]
+fn rename_from_the_historical_scope_is_silent() {
+    let sides = check(
+        Case::new("rn_hist", Pass::RepoEvents)
+            .all_repos()
+            .env("GHA2DB_DEBUG", "1")
+            .env("GHA2DB_GHAPISKIPFORKS", "")
+            .runs(2)
+            .projects_yaml(&feed_filter_yaml(
+                "['neworg']",
+                "    hist_command_line: ['neworg,org']\n",
+            ))
+            .setup(|gh| {
+                gql_route(
+                    gh,
+                    vec![Scripted::ok(&hb_response(&[Ok(HbNode::new(
+                        REPO_ID, AWAY,
+                    )
+                    .issue(RECENT_TS)
+                    .fork(RECENT_TS)
+                    .owner(79))]))],
+                );
+                gh.get_ok(&feed_page_path(AWAY, 1), &away_feed());
+                gh.get_ok("/repos/elsewhere/repo/forks", &json!([]));
+            }),
+    );
+    both(&sides, |s| {
+        for run in 0..2 {
+            s.expect_line(run, FEED_FILTER_LINE);
+            s.expect_line(run, "org/repo: renamed to elsewhere/repo on GitHub");
+            s.expect_no_prefix(run, "WARNING: repo ");
+            s.expect_line(
+                run,
+                "ghapi2db repo events: elsewhere/repo: outside project 'test' org/repo rules, skipping the feed",
+            );
+            s.expect_line(
+                run,
+                "ghapi2db repo events: filtered out 1 repo(s) and 0 event(s) outside project 'test' org/repo/actor rules",
+            );
+        }
+        assert!(written_events(s).is_empty());
+        let reqs = s.requests();
+        assert!(!reqs.iter().any(|r| r.contains("/events?")), "{reqs:?}");
+        // the other passes follow the rename
+        assert!(
+            reqs.iter()
+                .any(|r| r.starts_with("GET /repos/elsewhere/repo/forks?")),
+            "{reqs:?}"
+        );
+        assert_eq!(
+            repo_rows(s),
+            rows(&[
+                &["500", AWAY, "79", "elsewhere"],
+                &["500", "org/repo", "1", "org"]
+            ])
+        );
+    });
+}
+
+/// Today's rules decide, also when the project has a historical scope: of two
+/// renamed repositories the one whose former name is tracked today gets the
+/// warning and keeps its feed, the one whose former name is only in
+/// `hist_command_line` gets neither.
+#[test]
+fn rename_warns_for_todays_scope_only() {
+    let sides = check(
+        Case::new("rn_today", Pass::RepoEvents)
+            .all_repos()
+            .env("GHA2DB_DEBUG", "1")
+            .projects_yaml(&feed_filter_yaml(
+                "['org']",
+                "    hist_command_line: ['org,oldorg']\n",
+            ))
+            .seed(&seed_repo(501, "oldorg/past", None))
+            .setup(|gh| {
+                gql_route(
+                    gh,
+                    vec![Scripted::ok(&hb_response(&[
+                        Ok(HbNode::new(501, "elsewhere/past")
+                            .issue(RECENT_TS)
+                            .owner(79)),
+                        Ok(HbNode::new(REPO_ID, AWAY).issue(RECENT_TS).owner(79)),
+                    ]))],
+                );
+                gh.get_ok(&feed_page_path(AWAY, 1), &away_feed());
+            }),
+    );
+    both(&sides, |s| {
+        s.expect_line(0, FEED_FILTER_LINE);
+        s.expect_line(0, "org/repo: renamed to elsewhere/repo on GitHub");
+        s.expect_line(0, "oldorg/past: renamed to elsewhere/past on GitHub");
+        s.expect_line(0, RENAME_WARNING);
+        assert_eq!(s.count_prefix(0, "WARNING: repo "), 1);
+        s.expect_line(
+            0,
+            "ghapi2db repo events: elsewhere/past: outside project 'test' org/repo rules, skipping the feed",
+        );
+        s.expect_no_prefix(0, "ghapi2db repo events: elsewhere/repo: outside project");
+        s.expect_line(
+            0,
+            "ghapi2db repo events: filtered out 1 repo(s) and 0 event(s) outside project 'test' org/repo/actor rules",
+        );
+        assert_eq!(
+            written_events(s),
+            rows(&[
+                &["WatchEvent", AWAY, "79", "500", "2020-05-03T09:58:00Z"],
+                &["WatchEvent", AWAY, "79", "500", "2020-05-03T09:59:00Z"],
+                &["WatchEvent", AWAY, "79", "500", "2020-05-03T10:00:00Z"],
+            ])
+        );
+        assert_eq!(
+            repo_rows(s),
+            rows(&[
+                &["500", AWAY, "79", "elsewhere"],
+                &["500", "org/repo", "1", "org"],
+                &["501", "elsewhere/past", "79", "elsewhere"],
+                &["501", "oldorg/past", "1", "org"]
+            ])
+        );
+        let reqs = s.requests();
+        assert!(
+            !reqs
+                .iter()
+                .any(|r| r.contains("/repos/elsewhere/past/") || r.contains("/repos/oldorg/")),
+            "{reqs:?}"
+        );
+    });
+}
+
+/// The repository left an owner the project excludes (`GHA2DB_EXCLUDE_ORGS`)
+/// for a tracked name: it is processed under the current name, and the feed
+/// events older than the move - which get the name of their time - are not
+/// written: a name of an excluded owner is never the project's.
+#[test]
+fn rename_feed_events_under_an_excluded_owner_are_not_written() {
+    let sides = check(
+        Case::new("rn_feed_exorg", Pass::RepoEvents)
+            .all_repos()
+            .env("GHA2DB_DEBUG", "1")
+            .projects_yaml(&feed_filter_yaml(
+                "['org,neworg']",
+                "    env:\n      GHA2DB_EXCLUDE_ORGS: org\n",
+            ))
+            .seed(&last_old_native())
+            .setup(|gh| {
+                gql_route(
+                    gh,
+                    vec![Scripted::ok(&hb_response(&[Ok(HbNode::new(
+                        REPO_ID, MOVED,
+                    )
+                    .issue(RECENT_TS)
+                    .owner(78))]))],
+                );
+                let star = |id: i64, at: &str| {
+                    feed_event(
+                        id,
+                        "WatchEvent",
+                        (REPO_ID, MOVED),
+                        (12, "bob"),
+                        at,
+                        json!({"action": "started"}),
+                    )
+                };
+                gh.get_ok(
+                    &feed_page_path(MOVED, 1),
+                    &in_org(
+                        json!([
+                            star(9200005, "2020-05-03T10:00:00Z"),
+                            star(9200004, "2020-05-03T09:30:01Z"),
+                            star(9200003, LAST_OLD),
+                            star(9200002, "2020-05-03T09:00:00Z"),
+                            star(9200001, "2020-01-15T00:00:00Z"),
+                        ]),
+                        78,
+                        "neworg",
+                    ),
+                );
+            }),
+    );
+    both(&sides, |s| {
+        s.expect_line(
+            0,
+            "ghapi2db repo events: filter: project 'test': 2 org(s), any repo, 0 excluded repo(s), 1 excluded org(s), exact false, actors filter false",
+        );
+        s.expect_line(0, "org/repo: renamed to neworg/repo on GitHub");
+        s.expect_no_prefix(0, "WARNING: repo ");
+        s.expect_no_prefix(0, "org/repo: neworg/repo is excluded");
+        s.expect_line(
+            0,
+            "ghapi2db repo events: processed 1 repos, 1 pages, checked 5, restored 2",
+        );
+        s.expect_line(
+            0,
+            "ghapi2db repo events: filtered out 0 repo(s) and 3 event(s) outside project 'test' org/repo/actor rules",
+        );
+        assert_eq!(
+            written_events(s),
+            rows(&[
+                &["WatchEvent", MOVED, "78", "500", "2020-05-03T09:30:01Z"],
+                &["WatchEvent", MOVED, "78", "500", "2020-05-03T10:00:00Z"],
+            ])
+        );
+        assert_eq!(
+            repo_rows(s),
+            rows(&[
+                &["500", MOVED, "78", "neworg"],
                 &["500", "org/repo", "1", "org"]
             ])
         );

@@ -108,7 +108,7 @@ type repoHeartbeat struct {
 	moved          bool // resolves to a different repository id than the tracked one
 	unknown        bool // heartbeat failed: treated as active in every pass
 	archived       bool
-	excluded       bool   // GitHub's current name is in the project's GHA2DB_EXCLUDE_REPOS: no pass processes it
+	excluded       bool   // GitHub's current name is in the project's GHA2DB_EXCLUDE_REPOS (or its owner in GHA2DB_EXCLUDE_ORGS): no pass processes it
 	reason         string // not found: the GraphQL error type (NOT_FOUND, FORBIDDEN, ...)
 	databaseID     int64
 	nameWithOwner  string
@@ -598,7 +598,6 @@ func (s *repoScope) runHeartbeat(gctx context.Context, ctx *lib.Ctx, c *sql.DB, 
 // feed and the heartbeat's rename handling apply the same rules
 type projectRules struct {
 	filter lib.ProjectFilter // `command_line`: what the project's gha2db ingests today
-	hist   lib.ProjectFilter // `hist_command_line`: the biggest scope the project ever had
 }
 
 var (
@@ -614,24 +613,26 @@ func getProjectRules(ctx *lib.Ctx) *projectRules {
 		projects, path := lib.ReadProjectsIfPresent(ctx)
 		gRules = &projectRules{
 			filter: lib.NewProjectFilter(ctx, projects, ctx.PgDB, path, false),
-			hist:   lib.NewProjectFilter(ctx, projects, ctx.PgDB, path, true),
 		}
 	}
 	return gRules
 }
 
-// covers - does the project track the name: today or in its historical scope
+// covers - does the project track the name today (`command_line`). A name that is only inside the historical
+// scope (`hist_command_line`) does not count: the project does not follow that repository any more, so its
+// rename is nothing to warn about (an archived project in a union database, an organization the project left)
 func (r *projectRules) covers(name string) bool {
-	return r.filter.RepoHit(name) || r.hist.RepoHit(name)
+	return r.filter.RepoHit(name)
 }
 
 // followRenames - GitHub's API answers always carry the current name of a repository, so the repositories GitHub
 // reports under another name than the database (same repository id) are processed under their current names by
 // every pass: the gha_repos (and gha_orgs) rows of the current name are added the way the event writer adds them
 // and the name replaces the database one in the scope (each stored event then gets the name of its time, see
-// lib.RepoNameAt). A repository whose current name is in the project's GHA2DB_EXCLUDE_REPOS is skipped by every
-// pass. A current name outside the project's rules while a former name of the repository is inside gets the
-// warning: once per run, because the heartbeat is evaluated once per process. Returns the log lines.
+// lib.RepoNameAt). A repository whose current name is in the project's GHA2DB_EXCLUDE_REPOS, or whose current
+// owner is in its GHA2DB_EXCLUDE_ORGS, is skipped by every pass. A current name outside the project's rules
+// while a former name of the repository is inside today's rules gets the warning: once per run, because the
+// heartbeat is evaluated once per process. Returns the log lines.
 func (s *repoScope) followRenames(ctx *lib.Ctx, c *sql.DB) (lines []string) {
 	rules := getProjectRules(ctx)
 	s.dbNames = make(map[string]string)
@@ -642,10 +643,10 @@ func (s *repoScope) followRenames(ctx *lib.Ctx, c *sql.DB) (lines []string) {
 			continue
 		}
 		current := hb.nameWithOwner
-		if rules.filter.RepoExcluded(current) {
+		if by := rules.filter.RepoExcludedBy(current); by != "" {
 			hb.excluded = true
 			if ctx.Debug > 0 {
-				lines = append(lines, fmt.Sprintf("%s: %s is excluded by project '%s' (GHA2DB_EXCLUDE_REPOS), skipping\n", orgRepo, current, rules.filter.Name))
+				lines = append(lines, fmt.Sprintf("%s: %s is excluded by project '%s' (%s), skipping\n", orgRepo, current, rules.filter.Name, by))
 			}
 			continue
 		}

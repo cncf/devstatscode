@@ -342,6 +342,8 @@ pub struct Ctx {
     pub affiliations_json: String,
     /// From GHA2DB_EXCLUDE_REPOS, gha2db, ghapi2db, get_repos, reconcile_dbs tools, default "" - comma separated list of repos to exclude, example: "theupdateframework/notary,theupdateframework/other"
     pub exclude_repos: BTreeMap<String, bool>,
+    /// From GHA2DB_EXCLUDE_ORGS, gha2db, ghapi2db, get_repos, reconcile_dbs tools, default "" - comma separated list of repository owners (organizations or users) to exclude with all their repos, example: "kubernetes-retired,some-user"
+    pub exclude_orgs: BTreeMap<String, bool>,
     /// From GHA2DB_INPUT_DBS, merge_dbs tool - list of input databases to merge, order matters - first one will insert on a clean DB, next will do insert ignore (to avoid constraints failure due to common data)
     pub input_dbs: Vec<String>,
     /// From GHA2DB_OUTPUT_DB, merge_dbs tool - output database to merge into
@@ -861,8 +863,9 @@ impl Ctx {
             }
         }
 
-        // Exclude repos, exclude vars, only vars, only metrics, exclude metrics
+        // Exclude repos, exclude orgs, exclude vars, only vars, only metrics, exclude metrics
         self.exclude_repos = comma_set("GHA2DB_EXCLUDE_REPOS");
+        self.exclude_orgs = comma_set("GHA2DB_EXCLUDE_ORGS");
         self.exclude_vars = comma_set("GHA2DB_EXCLUDE_VARS");
         self.only_vars = comma_set("GHA2DB_ONLY_VARS");
         self.only_metrics = comma_set("GHA2DB_ONLY_METRICS");
@@ -1179,6 +1182,7 @@ impl Ctx {
             ("ProjectsOverride", gofmt::map(&self.projects_override)),
             ("AffiliationsJSON", self.affiliations_json.clone()),
             ("ExcludeRepos", gofmt::map(&self.exclude_repos)),
+            ("ExcludeOrgs", gofmt::map(&self.exclude_orgs)),
             ("InputDBs", gofmt::slice(&self.input_dbs)),
             ("OutputDB", self.output_db.clone()),
             ("TmOffset", self.tm_offset.to_string()),
@@ -2344,6 +2348,24 @@ mod tests {
             },
         },
         Case {
+            name: "Setting exclude orgs",
+            env: &[("GHA2DB_EXCLUDE_ORGS", "org1,,some-user,org1")],
+            set: |c| {
+                c.exclude_orgs = bmap(&[("org1", true), ("some-user", true)]);
+            },
+        },
+        Case {
+            name: "Setting exclude repos and exclude orgs",
+            env: &[
+                ("GHA2DB_EXCLUDE_REPOS", "org1/repo2"),
+                ("GHA2DB_EXCLUDE_ORGS", "org3"),
+            ],
+            set: |c| {
+                c.exclude_repos = bmap(&[("org1/repo2", true)]);
+                c.exclude_orgs = bmap(&[("org3", true)]);
+            },
+        },
+        Case {
             name: "Setting exclude variables",
             env: &[("GHA2DB_EXCLUDE_VARS", "hostname,projects_health_partial_html,,")],
             set: |c| {
@@ -2458,7 +2480,7 @@ mod tests {
             },
         },
         ];
-        assert_eq!(cases.len(), 125);
+        assert_eq!(cases.len(), 127);
         let default = default_context();
         for (index, case) in cases.iter().enumerate() {
             let mut expected = default.copy_context();

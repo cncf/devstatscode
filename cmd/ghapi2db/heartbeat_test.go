@@ -10,9 +10,9 @@ import (
 	lib "github.com/cncf/devstatscode"
 )
 
-// testRules - project rules like getProjectRules builds them: `command_line` and `hist_command_line` filters
+// testRules - project rules like getProjectRules builds them: the `command_line` filter
 func testRules(t *testing.T, project lib.Project) *projectRules {
-	for _, name := range []string{"ENV_SET", "GHA2DB_EXCLUDE_REPOS", "GHA2DB_EXACT", "GHA2DB_PROJECT"} {
+	for _, name := range []string{"ENV_SET", "GHA2DB_EXCLUDE_REPOS", "GHA2DB_EXCLUDE_ORGS", "GHA2DB_EXACT", "GHA2DB_PROJECT"} {
 		value, had := os.LookupEnv(name)
 		t.Cleanup(func() {
 			if had {
@@ -28,7 +28,6 @@ func testRules(t *testing.T, project lib.Project) *projectRules {
 	projects := &lib.AllProjects{Projects: map[string]lib.Project{"proj": project}}
 	return &projectRules{
 		filter: lib.NewProjectFilter(&ctx, projects, "proj", "p.yaml", false),
-		hist:   lib.NewProjectFilter(&ctx, projects, "proj", "p.yaml", true),
 	}
 }
 
@@ -153,22 +152,24 @@ func TestSwapName(t *testing.T) {
 }
 
 func TestProjectRulesFormerName(t *testing.T) {
-	// today's rules: the new organization; historical rules: also the names the repositories had before
+	// today's rules: the new organization; historical rules: also the names the repositories had before.
+	// Only today's rules count: a repository the project followed long ago is not followed any more
 	rules := testRules(t, lib.Project{
-		CommandLine:     []string{"neworg"},
-		HistCommandLine: []string{"neworg,oldorg/repo,oldorg/other"},
-		Env:             map[string]string{"GHA2DB_EXCLUDE_REPOS": "neworg/excluded,oldorg/other"},
+		CommandLine:     []string{"neworg,badorg"},
+		HistCommandLine: []string{"neworg,badorg,oldorg/repo,oldorg/other"},
+		Env:             map[string]string{"GHA2DB_EXCLUDE_REPOS": "neworg/excluded,oldorg/other", "GHA2DB_EXCLUDE_ORGS": "badorg"},
 	})
-	if !rules.filter.Active() || !rules.hist.Active() || !rules.hist.HistRules {
+	if !rules.filter.Active() || rules.filter.HistRules {
 		t.Fatalf("rules not active: %+v", rules)
 	}
 	covers := map[string]bool{
 		"neworg/repo":     true,  // today's rules
-		"oldorg/repo":     true,  // historical rules only
+		"oldorg/repo":     false, // historical rules only
 		"oldorg/unknown":  false, // neither
 		"elsewhere/repo":  false,
 		"neworg/excluded": false, // excluded names are never tracked
 		"oldorg/other":    false,
+		"badorg/repo":     false, // an excluded owner is never tracked, although today's rules list the org
 		"":                false,
 	}
 	for name, exp := range covers {
@@ -181,13 +182,17 @@ func TestProjectRulesFormerName(t *testing.T) {
 		names                  []string
 		expected               string
 	}{
-		{"renamed now, the database name is tracked", "oldorg/repo", "elsewhere/repo", []string{"oldorg/repo"}, "oldorg/repo"},
+		{"renamed now, the database name is tracked", "neworg/was", "elsewhere/repo", []string{"neworg/was"}, "neworg/was"},
 		{"renamed now, the database name is tracked (no gha_repos names needed)", "neworg/repo", "elsewhere/repo", nil, "neworg/repo"},
-		{"renamed now, another former name is tracked", "third/repo", "elsewhere/repo", []string{"third/repo", "oldorg/repo", "elsewhere/repo"}, "oldorg/repo"},
-		{"renamed earlier (same name now), a former name is tracked", "elsewhere/repo", "elsewhere/repo", []string{"elsewhere/repo", "oldorg/repo"}, "oldorg/repo"},
+		{"renamed now, another former name is tracked", "third/repo", "elsewhere/repo", []string{"third/repo", "neworg/was", "elsewhere/repo"}, "neworg/was"},
+		{"renamed earlier (same name now), a former name is tracked", "elsewhere/repo", "elsewhere/repo", []string{"elsewhere/repo", "neworg/was"}, "neworg/was"},
 		{"several tracked former names: the alphabetically first", "elsewhere/repo", "elsewhere/repo", []string{"oldorg/repo", "neworg/zzz", "neworg/aaa"}, "neworg/aaa"},
 		{"no tracked name at all", "third/repo", "elsewhere/repo", []string{"third/repo", "fourth/repo"}, ""},
 		{"only an excluded former name", "oldorg/other", "elsewhere/repo", []string{"oldorg/other", "neworg/excluded"}, ""},
+		{"only a former name of an excluded owner", "badorg/repo", "elsewhere/repo", []string{"badorg/repo", "badorg/other"}, ""},
+		{"the database name is only in the historical rules", "oldorg/repo", "elsewhere/repo", []string{"oldorg/repo"}, ""},
+		{"a former name is only in the historical rules", "third/repo", "elsewhere/repo", []string{"third/repo", "oldorg/repo", "elsewhere/repo"}, ""},
+		{"renamed earlier (same name now), the former name is only in the historical rules", "elsewhere/repo", "elsewhere/repo", []string{"elsewhere/repo", "oldorg/repo"}, ""},
 		{"the current name does not count as a former name", "neworg/repo", "neworg/repo", []string{"neworg/repo"}, ""},
 		{"no names", "elsewhere/repo", "elsewhere/repo", nil, ""},
 	}
@@ -196,10 +201,17 @@ func TestProjectRulesFormerName(t *testing.T) {
 			t.Errorf("%s: formerName(%s, %s, %v) = %q, expected %q", c.what, c.orgRepo, c.current, c.names, got, c.expected)
 		}
 	}
+	// the excluded owner: named by the setting that excludes it
+	if by := rules.filter.RepoExcludedBy("badorg/repo"); by != "GHA2DB_EXCLUDE_ORGS" {
+		t.Errorf("RepoExcludedBy(badorg/repo) = %q", by)
+	}
+	if by := rules.filter.RepoExcludedBy("neworg/excluded"); by != "GHA2DB_EXCLUDE_REPOS" {
+		t.Errorf("RepoExcludedBy(neworg/excluded) = %q", by)
+	}
 
-	// without `hist_command_line` the historical rules are today's rules
+	// without `hist_command_line` nothing differs: today's rules
 	rules = testRules(t, lib.Project{CommandLine: []string{"neworg"}})
-	if rules.hist.HistRules || !rules.covers("neworg/repo") || rules.covers("oldorg/repo") {
+	if !rules.covers("neworg/repo") || rules.covers("oldorg/repo") {
 		t.Errorf("rules without hist_command_line: %+v", rules)
 	}
 	if got := rules.formerName("oldorg/repo", "elsewhere/repo", []string{"oldorg/repo"}); got != "" {
@@ -210,7 +222,6 @@ func TestProjectRulesFormerName(t *testing.T) {
 	var ctx lib.Ctx
 	none := &projectRules{
 		filter: lib.NewProjectFilter(&ctx, nil, "proj", "p.yaml", false),
-		hist:   lib.NewProjectFilter(&ctx, nil, "proj", "p.yaml", true),
 	}
 	if none.filter.Active() || none.filter.RepoExcluded("any/repo") || !none.filter.RepoHit("any/repo") {
 		t.Errorf("rules without a project: %+v", none)

@@ -49,7 +49,10 @@ and `shared_mode_with_a_child_project_name_still_uses_the_shared_projects_rules`
 the shared database's own project (`selfref`, with an org list and
 `GHA2DB_EXCLUDE_REPOS`) decides what is pulled from the children — also when
 `GHA2DB_PROJECT` names a child — so the children may track more, fewer or
-different repositories than the shared project. Without a `projects.yaml`
+different repositories than the shared project. `GHA2DB_EXCLUDE_ORGS`
+(every repository of a listed owner is excluded) is covered by
+`excluded_orgs_are_applied` and
+`shared_mode_applies_the_shared_projects_exclude_orgs`. Without a `projects.yaml`
 the header reads `filter: none (no ./projects.yaml)`; with one where no
 enabled project owns the target it reads `filter: none (no enabled project
 uses this database in ./projects.yaml)` and nothing is filtered
