@@ -159,6 +159,7 @@ type Ctx struct {
 	MaxRunningFlagAge        time.Duration                // From GHA2DB_MAX_RUNNING_FLAG_AGE, how log "running_flag" can be present for next devstats sync to treat it as orphan, default "9h"
 	CheckImportedSHA         bool                         // From GHA2DB_CHECK_IMPORTED_SHA, import_affs tool - check if given JSON was already imported using 'gha_imported_shas' table
 	OnlyCheckImportedSHA     bool                         // From GHA2DB_ONLY_CHECK_IMPORTED_SHA, import_affs tool - check if given JSON was already imported using 'gha_imported_shas' table, do not attempt to import, only return status: 3=imported, 0=not imported
+	AffsClean                bool                         // From GHA2DB_AFFS_CLEAN, import_affs tool - run scripts/clean_affiliations.sql and write actors emails, names, companies, affiliations and the imported SHAs in a single transaction
 	EnableMetricsDrop        bool                         // From GHA2DB_ENABLE_METRICS_DROP, if enabled will process each metric's 'drop:' property if present - use when regenerating affiliations data or reinitializing entire TSDB data
 	HTTPTimeout              int                          // From GHA2DB_HTTP_TIMEOUT, gha2db - data.gharchive.org timeout value in minutes, default 2
 	HTTPRetry                int                          // From GHA2DB_HTTP_RETRY, gha2db - data.gharchive.org data fetch retries, default 4 (each retry takes 1*timeout*N), so in default config it will try timeouts: 1min, 2min, 3min, but if timeout is 3 and retry is 2, it will try 3min, 6min
@@ -862,6 +863,7 @@ func (ctx *Ctx) Init() {
 	// Check Imported SHAs
 	ctx.CheckImportedSHA = os.Getenv("GHA2DB_CHECK_IMPORTED_SHA") != ""
 	ctx.OnlyCheckImportedSHA = os.Getenv("GHA2DB_ONLY_CHECK_IMPORTED_SHA") != ""
+	ctx.AffsClean = os.Getenv("GHA2DB_AFFS_CLEAN") != ""
 
 	// Calculate all periods?
 	ctx.ComputeAll = os.Getenv("GHA2DB_COMPUTE_ALL") != ""
@@ -1136,6 +1138,7 @@ func (ctx *Ctx) CopyContext() *Ctx {
 		CheckRunningFlag:         ctx.CheckRunningFlag,
 		CheckImportedSHA:         ctx.CheckImportedSHA,
 		OnlyCheckImportedSHA:     ctx.OnlyCheckImportedSHA,
+		AffsClean:                ctx.AffsClean,
 		SetRunningFlag:           ctx.SetRunningFlag,
 		MaxRunningFlagAge:        ctx.MaxRunningFlagAge,
 		SkipDatesYaml:            ctx.SkipDatesYaml,

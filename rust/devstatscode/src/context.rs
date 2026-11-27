@@ -472,6 +472,8 @@ pub struct Ctx {
     pub check_imported_sha: bool,
     /// From GHA2DB_ONLY_CHECK_IMPORTED_SHA, import_affs tool - check if given JSON was already imported using 'gha_imported_shas' table, do not attempt to import, only return status: 3=imported, 0=not imported
     pub only_check_imported_sha: bool,
+    /// From GHA2DB_AFFS_CLEAN, import_affs tool - run scripts/clean_affiliations.sql and write actors emails, names, companies, affiliations and the imported SHAs in a single transaction
+    pub affs_clean: bool,
     /// From GHA2DB_ENABLE_METRICS_DROP, if enabled will process each metric's 'drop:' property if present - use when regenerating affiliations data or reinitializing entire TSDB data
     pub enable_metrics_drop: bool,
     /// From GHA2DB_HTTP_TIMEOUT, gha2db - data.gharchive.org timeout value in minutes, default 2
@@ -961,6 +963,7 @@ impl Ctx {
         // Check Imported SHAs
         self.check_imported_sha = env_set("GHA2DB_CHECK_IMPORTED_SHA");
         self.only_check_imported_sha = env_set("GHA2DB_ONLY_CHECK_IMPORTED_SHA");
+        self.affs_clean = env_set("GHA2DB_AFFS_CLEAN");
 
         // Calculate all periods?
         self.compute_all = env_set("GHA2DB_COMPUTE_ALL");
@@ -1267,6 +1270,7 @@ impl Ctx {
                 "OnlyCheckImportedSHA",
                 self.only_check_imported_sha.to_string(),
             ),
+            ("AffsClean", self.affs_clean.to_string()),
             ("EnableMetricsDrop", self.enable_metrics_drop.to_string()),
             ("HTTPTimeout", self.http_timeout.to_string()),
             ("HTTPRetry", self.http_retry.to_string()),
@@ -2220,6 +2224,13 @@ mod tests {
             },
         },
         Case {
+            name: "Clean affiliations import in a single transaction",
+            env: &[("GHA2DB_AFFS_CLEAN", "1")],
+            set: |c| {
+                c.affs_clean = true;
+            },
+        },
+        Case {
             name: "Set devstats running flag",
             env: &[("GHA2DB_SET_RUNNING_FLAG", "1")],
             set: |c| {
@@ -2480,7 +2491,7 @@ mod tests {
             },
         },
         ];
-        assert_eq!(cases.len(), 127);
+        assert_eq!(cases.len(), 128);
         let default = default_context();
         for (index, case) in cases.iter().enumerate() {
             let mut expected = default.copy_context();

@@ -19,12 +19,13 @@ use std::fmt;
 use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use devstatscode::chrono::{DateTime, TimeZone, Utc};
 use devstatscode::pg::{
-    self, exec_sql_with_err, fatal_on_pg_err, insert_ignore, n_value, n_values, query_sql_with_err,
-    trunc_to_bytes, PgConn, SqlArg,
+    self, exec_sql_tx, exec_sql_with_err, fatal_on_pg_err, fatal_on_pg_error, go_quote,
+    insert_ignore, n_array, n_value, n_values, query_sql_with_err, trunc_to_bytes, PgConn, PgError,
+    PgTx, SqlArg,
 };
 use devstatscode::yamlv2::de as yde;
 use devstatscode::{
@@ -473,6 +474,193 @@ fn set_imported_sha(con: &PgConn, ctx: &Ctx, sha: &str) {
     );
 }
 
+/// Go `atomicBatch`: rows per insert statement of the `GHA2DB_AFFS_CLEAN`
+/// transaction.
+const ATOMIC_BATCH: usize = 1000;
+
+/// Go `affRow`: a `gha_actors_affiliations` row.
+type AffRow = (i64, String, String, DateTime<Utc>, DateTime<Utc>, String);
+
+/// Go `atomicRows`: rows collected for the `GHA2DB_AFFS_CLEAN` transaction.
+#[derive(Debug, Default)]
+struct AtomicRows {
+    emails: Vec<(i64, String)>,
+    names: Vec<(i64, String)>,
+    companies: Vec<String>,
+    affs: Vec<AffRow>,
+}
+
+impl AtomicRows {
+    /// Go `sort`: the row kept among rows sharing a primary key must not
+    /// depend on the threads order.
+    fn sort(&mut self) {
+        self.emails.sort();
+        self.names.sort();
+        self.companies.sort();
+        self.affs.sort();
+    }
+}
+
+/// Go `insertRowsSQL`: the insert of `n_rows` rows of `n_cols` columns that
+/// skips the existing rows.
+fn insert_rows_sql(into: &str, n_cols: usize, n_rows: usize) -> String {
+    let values: Vec<String> = (0..n_rows).map(|i| n_array(n_cols, i * n_cols)).collect();
+    insert_ignore(&format!("into {into} values{}", values.join(", ")))
+}
+
+/// Go `insertRows`: insert the rows in batches.
+fn insert_rows<T>(
+    tx: &mut PgTx<'_>,
+    ctx: &Ctx,
+    into: &str,
+    n_cols: usize,
+    rows: &[T],
+    row: impl Fn(&T) -> Vec<SqlArg>,
+) -> Result<(), PgError> {
+    for chunk in rows.chunks(ATOMIC_BATCH) {
+        let mut args = Vec::with_capacity(chunk.len() * n_cols);
+        for r in chunk {
+            args.extend(row(r));
+        }
+        exec_sql_tx(tx, ctx, &insert_rows_sql(into, n_cols, chunk.len()), &args)?;
+    }
+    Ok(())
+}
+
+/// The statements of Go `writeAtomicTx`.
+fn write_atomic_statements(
+    tx: &mut PgTx<'_>,
+    ctx: &Ctx,
+    clean_sql: &str,
+    rows: &AtomicRows,
+    shas: &[String],
+) -> Result<(), PgError> {
+    exec_sql_tx(tx, ctx, clean_sql, &[])?;
+    let actor_value = |r: &(i64, String)| vec![SqlArg::from(r.0), SqlArg::from(r.1.as_str())];
+    insert_rows(
+        tx,
+        ctx,
+        "gha_actors_emails(actor_id, email)",
+        2,
+        &rows.emails,
+        actor_value,
+    )?;
+    insert_rows(
+        tx,
+        ctx,
+        "gha_actors_names(actor_id, name)",
+        2,
+        &rows.names,
+        actor_value,
+    )?;
+    insert_rows(tx, ctx, "gha_companies(name)", 1, &rows.companies, |r| {
+        vec![SqlArg::from(r.as_str())]
+    })?;
+    insert_rows(
+        tx,
+        ctx,
+        "gha_actors_affiliations(actor_id, company_name, original_company_name, dt_from, dt_to, source)",
+        6,
+        &rows.affs,
+        |r| {
+            vec![
+                SqlArg::from(r.0),
+                SqlArg::from(r.1.as_str()),
+                SqlArg::from(r.2.as_str()),
+                SqlArg::from(r.3),
+                SqlArg::from(r.4),
+                SqlArg::from(r.5.as_str()),
+            ]
+        },
+    )?;
+    for sha in shas {
+        exec_sql_tx(
+            tx,
+            ctx,
+            &format!(
+                "insert into gha_imported_shas(sha) select {} on conflict do nothing",
+                n_value(1)
+            ),
+            &[SqlArg::from(sha.as_str())],
+        )?;
+    }
+    Ok(())
+}
+
+/// Go `writeAtomicTx`: run the `GHA2DB_AFFS_CLEAN` transaction once, rolled
+/// back on any error.
+fn write_atomic_tx(
+    con: &PgConn,
+    ctx: &Ctx,
+    clean_sql: &str,
+    rows: &AtomicRows,
+    shas: &[String],
+) -> Result<(), PgError> {
+    let mut tx = con.begin()?;
+    match write_atomic_statements(&mut tx, ctx, clean_sql, rows, shas) {
+        Ok(()) => tx.commit(),
+        Err(e) => {
+            let _ = tx.rollback();
+            Err(e)
+        }
+    }
+}
+
+/// Go `writeAtomic` (`GHA2DB_AFFS_CLEAN`): readers see the previous import
+/// until the commit and the new one after it. The complete transaction is
+/// repeated on serialization failures, deadlocks and lost connections.
+fn write_atomic(con: &PgConn, ctx: &Ctx, clean_sql: &str, rows: &mut AtomicRows, shas: &[String]) {
+    rows.sort();
+    let mut attempt = 0usize;
+    let last_err = loop {
+        let err = match write_atomic_tx(con, ctx, clean_sql, rows, shas) {
+            Ok(()) => return,
+            Err(err) => err,
+        };
+        let retry_transaction = err
+            .server()
+            .is_some_and(|e| e.code == "40001" || e.code == "40P01");
+        if retry_transaction {
+            let e = err.server().expect("server error");
+            eprintln!(
+                "PqError: code={}, name={}, detail={}; retrying complete affiliations transaction",
+                e.code,
+                e.name(),
+                e.detail
+            );
+        } else {
+            let status = fatal_on_pg_error(&err);
+            if status != consts::RETRY && status != consts::RECONNECT {
+                fatalf(format_args!(
+                    "unexpected affiliations transaction status {}: {}",
+                    go_quote(status),
+                    err
+                ));
+            }
+            if status == consts::RECONNECT {
+                con.reset();
+            }
+        }
+        if attempt >= ctx.trials.len() {
+            break err;
+        }
+        let delay = ctx.trials[attempt];
+        eprintln!(
+            "Will retry affiliations transaction after {} seconds...",
+            delay
+        );
+        if delay > 0 {
+            thread::sleep(Duration::from_secs(delay as u64));
+        }
+        attempt += 1;
+    };
+    fatalf(format_args!(
+        "affiliations transaction failed after {} attempts: {}",
+        ctx.trials.len() + 1,
+        last_err
+    ))
+}
+
 /// Go `scoreCSD`: how much country/sex/tz/age information a record carries.
 fn score_csd(csd: &CsData) -> f64 {
     let mut score = 0.0;
@@ -792,6 +980,24 @@ fn import_affs(json_fn: &str) -> i32 {
         return 2;
     }
 
+    // SQL of the GHA2DB_AFFS_CLEAN transaction, read before anything is written
+    let rows: Mutex<AtomicRows> = Mutex::new(AtomicRows::default());
+    let mut clean_sql = String::new();
+    if ctx.affs_clean {
+        clean_sql = match io::read_file(
+            &ctx,
+            &format!("{data_prefix}scripts/clean_affiliations.sql"),
+        ) {
+            Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+            Err(e) => fatal_on_error(e),
+        };
+        if clean_sql.trim().is_empty() {
+            fatalf(format_args!(
+                "{data_prefix}scripts/clean_affiliations.sql is empty"
+            ));
+        }
+    }
+
     // Threads
     let mut thr_n = threads::get_threads_num(&mut ctx);
     if thr_n > 10 {
@@ -1015,18 +1221,23 @@ fn import_affs(json_fn: &str) -> i32 {
             // And then in new API era 2015+ that actor was active too (so He/She will
             // have entry with valid GitHub actor_id > 0)
             for aid in &act_ids {
-                exec_sql_with_err(
-                    con,
-                    ctx,
-                    &insert_ignore(&format!(
-                        "into gha_actors_emails(actor_id, email) {}",
-                        n_values(2)
-                    )),
-                    &[
-                        SqlArg::from(*aid),
-                        SqlArg::from(maybe_hide(&trunc_to_bytes(email, 120))),
-                    ],
-                );
+                if ctx.affs_clean {
+                    let row = (*aid, maybe_hide(&trunc_to_bytes(email, 120)));
+                    rows.lock().unwrap().emails.push(row);
+                } else {
+                    exec_sql_with_err(
+                        con,
+                        ctx,
+                        &insert_ignore(&format!(
+                            "into gha_actors_emails(actor_id, email) {}",
+                            n_values(2)
+                        )),
+                        &[
+                            SqlArg::from(*aid),
+                            SqlArg::from(maybe_hide(&trunc_to_bytes(email, 120))),
+                        ],
+                    );
+                }
                 all_emails.fetch_add(1, Ordering::SeqCst);
             }
         }
@@ -1056,18 +1267,23 @@ fn import_affs(json_fn: &str) -> i32 {
             // One actor can have multiple names but...
             // One name can also belong to multiple actors
             for aid in &act_ids {
-                exec_sql_with_err(
-                    con,
-                    ctx,
-                    &insert_ignore(&format!(
-                        "into gha_actors_names(actor_id, name) {}",
-                        n_values(2)
-                    )),
-                    &[
-                        SqlArg::from(*aid),
-                        SqlArg::from(maybe_hide(&trunc_to_bytes(name, 120))),
-                    ],
-                );
+                if ctx.affs_clean {
+                    let row = (*aid, maybe_hide(&trunc_to_bytes(name, 120)));
+                    rows.lock().unwrap().names.push(row);
+                } else {
+                    exec_sql_with_err(
+                        con,
+                        ctx,
+                        &insert_ignore(&format!(
+                            "into gha_actors_names(actor_id, name) {}",
+                            n_values(2)
+                        )),
+                        &[
+                            SqlArg::from(*aid),
+                            SqlArg::from(maybe_hide(&trunc_to_bytes(name, 120))),
+                        ],
+                    );
+                }
                 all_names.fetch_add(1, Ordering::SeqCst);
             }
         }
@@ -1173,23 +1389,23 @@ fn import_affs(json_fn: &str) -> i32 {
         if company.len() > 63 {
             company = shorten_company(&company);
         }
-        exec_sql_with_err(
-            con,
-            ctx,
-            &insert_ignore(&format!("into gha_companies(name) {}", n_values(1))),
-            &[SqlArg::from(maybe_hide(&trunc_to_bytes(&company, 160)))],
-        );
-        let mapped_company = acq.lock().unwrap().map_company_name(&company);
-        if mapped_company != company {
+        let add_company = |name: &str| {
+            if ctx.affs_clean {
+                let name = maybe_hide(&trunc_to_bytes(name, 160));
+                rows.lock().unwrap().companies.push(name);
+                return;
+            }
             exec_sql_with_err(
                 con,
                 ctx,
                 &insert_ignore(&format!("into gha_companies(name) {}", n_values(1))),
-                &[SqlArg::from(maybe_hide(&trunc_to_bytes(
-                    &mapped_company,
-                    160,
-                )))],
+                &[SqlArg::from(maybe_hide(&trunc_to_bytes(name, 160)))],
             );
+        };
+        add_company(&company);
+        let mapped_company = acq.lock().unwrap().map_company_name(&company);
+        if mapped_company != company {
+            add_company(&mapped_company);
         }
     });
     printf!("Processed {} companies\n", companies.len());
@@ -1229,22 +1445,34 @@ fn import_affs(json_fn: &str) -> i32 {
         let mapped_company = acq.lock().unwrap().map_company_name(company);
         let source = trunc_to_bytes(&aff.source, 30);
         for aid in &act_ids {
-            exec_sql_with_err(
-                con,
-                ctx,
-                &insert_ignore(&format!(
-                    "into gha_actors_affiliations(actor_id, company_name, original_company_name, dt_from, dt_to, source) {}",
-                    n_values(6)
-                )),
-                &[
-                    SqlArg::from(*aid),
-                    SqlArg::from(maybe_hide(&trunc_to_bytes(&mapped_company, 160))),
-                    SqlArg::from(maybe_hide(&trunc_to_bytes(company, 160))),
-                    SqlArg::from(aff.from),
-                    SqlArg::from(aff.to),
-                    SqlArg::from(source.as_str()),
-                ],
-            );
+            if ctx.affs_clean {
+                let row = (
+                    *aid,
+                    maybe_hide(&trunc_to_bytes(&mapped_company, 160)),
+                    maybe_hide(&trunc_to_bytes(company, 160)),
+                    aff.from,
+                    aff.to,
+                    source.clone(),
+                );
+                rows.lock().unwrap().affs.push(row);
+            } else {
+                exec_sql_with_err(
+                    con,
+                    ctx,
+                    &insert_ignore(&format!(
+                        "into gha_actors_affiliations(actor_id, company_name, original_company_name, dt_from, dt_to, source) {}",
+                        n_values(6)
+                    )),
+                    &[
+                        SqlArg::from(*aid),
+                        SqlArg::from(maybe_hide(&trunc_to_bytes(&mapped_company, 160))),
+                        SqlArg::from(maybe_hide(&trunc_to_bytes(company, 160))),
+                        SqlArg::from(aff.from),
+                        SqlArg::from(aff.to),
+                        SqlArg::from(source.as_str()),
+                    ],
+                );
+            }
             added_affs.fetch_add(1, Ordering::SeqCst);
         }
     });
@@ -1286,6 +1514,26 @@ fn import_affs(json_fn: &str) -> i32 {
             continue;
         }
         printf!("Used mapping '{}' --> '{}'\n", company, mapped);
+    }
+
+    if ctx.affs_clean {
+        let mut shas: Vec<String> = Vec::new();
+        if ctx.check_imported_sha {
+            shas.push(current_sha.clone());
+            if !ctx.skip_company_acq {
+                shas.push(current_sha2.clone());
+            }
+        }
+        let mut rows = rows.into_inner().unwrap();
+        write_atomic(con, ctx, &clean_sql, &mut rows, &shas);
+        printf!(
+            "Clean and import in a single transaction: emails: {}, names: {}, companies: {}, affiliations: {}\n",
+            rows.emails.len(),
+            rows.names.len(),
+            rows.companies.len(),
+            rows.affs.len()
+        );
+        return 0;
     }
 
     // If check imported flag is set, then mark imported file
@@ -1442,5 +1690,224 @@ mod tests {
         );
         assert_eq!(go_set_string(["b", "a"].iter()), "map[b:{} a:{}]");
         assert_eq!(go_set_string([1, 2].iter()), "map[1:{} 2:{}]");
+    }
+
+    #[test]
+    fn insert_rows_sql_like_go() {
+        assert_eq!(
+            insert_rows_sql("gha_companies(name)", 1, 1),
+            "insert into gha_companies(name) values($1) on conflict do nothing"
+        );
+        assert_eq!(
+            insert_rows_sql("gha_actors_emails(actor_id, email)", 2, 3),
+            "insert into gha_actors_emails(actor_id, email) values($1, $2), ($3, $4), ($5, $6) on conflict do nothing"
+        );
+    }
+
+    fn day(y: i32) -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(y, 1, 1, 0, 0, 0).unwrap()
+    }
+
+    fn aff(id: i64, company: &str, original: &str, to: i32, source: &str) -> AffRow {
+        (
+            id,
+            company.to_string(),
+            original.to_string(),
+            day(1900),
+            day(to),
+            source.to_string(),
+        )
+    }
+
+    /// Bytes order strings, then the dates, then the source: the same order
+    /// as Go `atomicRows.sort`.
+    #[test]
+    fn atomic_rows_sort_like_go() {
+        let mut rows = AtomicRows {
+            emails: vec![
+                (2, "b".into()),
+                (1, "z".into()),
+                (1, "a".into()),
+                (-5, "é".into()),
+                (1, "Z".into()),
+            ],
+            names: vec![(7, "b".into()), (7, "a".into())],
+            companies: vec!["b".into(), "B".into(), "a".into()],
+            affs: vec![
+                aff(1, "Acme", "Acme Inc", 2100, "user"),
+                aff(1, "Acme", "ACME", 2100, "manual"),
+                aff(1, "Acme", "ACME", 2020, "user"),
+                aff(1, "Acme", "ACME", 2100, "config"),
+                aff(0, "Zeta", "Zeta", 2100, ""),
+            ],
+        };
+        rows.sort();
+        assert_eq!(
+            rows.emails,
+            vec![
+                (-5, "é".to_string()),
+                (1, "Z".to_string()),
+                (1, "a".to_string()),
+                (1, "z".to_string()),
+                (2, "b".to_string())
+            ]
+        );
+        assert_eq!(rows.names, vec![(7, "a".to_string()), (7, "b".to_string())]);
+        assert_eq!(rows.companies, vec!["B", "a", "b"]);
+        assert_eq!(
+            rows.affs,
+            vec![
+                aff(0, "Zeta", "Zeta", 2100, ""),
+                aff(1, "Acme", "ACME", 2020, "user"),
+                aff(1, "Acme", "ACME", 2100, "config"),
+                aff(1, "Acme", "ACME", 2100, "manual"),
+                aff(1, "Acme", "Acme Inc", 2100, "user"),
+            ]
+        );
+    }
+
+    fn fixture_sql(rel: &str) -> String {
+        std::fs::read_to_string(devstats_compat::fixture(rel)).unwrap()
+    }
+
+    fn table(con: &PgConn, sql: &str) -> Vec<Vec<String>> {
+        devstats_compat::pg::snapshot(con, sql, &[]).rows
+    }
+
+    /// The previous import of the database tests: one actor with an imported
+    /// email and name, one email and one name kept by `origin = 1`.
+    fn previous_import(name: &str) -> Option<devstats_compat::pg::TestDb> {
+        let db = devstats_compat::pg::TestDb::fresh(name)?;
+        db.exec(&fixture_sql("import_affs/schema.sql"));
+        db.exec(
+            "insert into gha_actors_emails(actor_id, email, origin) values (1, 'old@x', 0), (1, 'kept@x', 1); \
+             insert into gha_actors_names(actor_id, name, origin) values (1, 'Old', 0), (1, 'Kept', 1); \
+             insert into gha_companies(name) values ('Old Co'); \
+             insert into gha_actors_affiliations(actor_id, company_name, original_company_name, dt_from, dt_to, source) \
+             values (1, 'Old Co', 'Old Co', '1900-01-01', '2100-01-01', 'user')",
+        );
+        Some(db)
+    }
+
+    fn new_import() -> AtomicRows {
+        AtomicRows {
+            emails: vec![(1, "new@x".into()), (1, "kept@x".into())],
+            names: vec![(1, "New".into())],
+            // more than two insert statements
+            companies: (0..2500).map(|i| format!("Co {i:04}")).collect(),
+            // the same primary key twice: the smaller row is the one stored
+            affs: vec![
+                aff(1, "Co 0001", "Zeta", 2100, "user"),
+                aff(1, "Co 0001", "Alpha", 2100, "manual"),
+                aff(1, "Co 0002", "Co 0002", 2020, "user"),
+            ],
+        }
+    }
+
+    const PREVIOUS: &[&str] = &[
+        "select actor_id, email, origin from gha_actors_emails order by 2",
+        "select actor_id, name, origin from gha_actors_names order by 2",
+        "select name from gha_companies order by 1",
+        "select company_name, original_company_name, source from gha_actors_affiliations order by 1",
+        "select sha from gha_imported_shas order by 1",
+    ];
+
+    fn assert_new_import(con: &PgConn) {
+        assert_eq!(
+            table(con, PREVIOUS[0]),
+            vec![vec!["1", "kept@x", "1"], vec!["1", "new@x", "0"]]
+        );
+        assert_eq!(
+            table(con, PREVIOUS[1]),
+            vec![vec!["1", "Kept", "1"], vec!["1", "New", "0"]]
+        );
+        assert_eq!(
+            table(
+                con,
+                "select count(*), min(name), max(name) from gha_companies"
+            ),
+            vec![vec!["2500", "Co 0000", "Co 2499"]]
+        );
+        assert_eq!(
+            table(con, PREVIOUS[3]),
+            vec![
+                vec!["Co 0001", "Alpha", "manual"],
+                vec!["Co 0002", "Co 0002", "user"]
+            ]
+        );
+        assert_eq!(table(con, PREVIOUS[4]), vec![vec!["sha1"], vec!["sha2"]]);
+    }
+
+    #[test]
+    fn write_atomic_replaces_previous_import() {
+        let Some(db) = previous_import("import_affs_unit_replace") else {
+            return;
+        };
+        let con = db.conn();
+        let mut rows = new_import();
+        write_atomic(
+            &con,
+            &db.ctx,
+            &fixture_sql("import_affs/clean_affiliations.sql"),
+            &mut rows,
+            &["sha1".to_string(), "sha2".to_string()],
+        );
+        assert_new_import(&con);
+        con.close();
+    }
+
+    #[test]
+    fn write_atomic_tx_rolls_back() {
+        let Some(db) = previous_import("import_affs_unit_rollback") else {
+            return;
+        };
+        db.exec("alter table gha_companies add constraint no_last check (name <> 'Co 2499')");
+        let con = db.conn();
+        let before: Vec<_> = PREVIOUS.iter().map(|q| table(&con, q)).collect();
+        let mut rows = new_import();
+        rows.sort();
+        let err = write_atomic_tx(
+            &con,
+            &db.ctx,
+            &fixture_sql("import_affs/clean_affiliations.sql"),
+            &rows,
+            &["sha1".to_string()],
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), "23514");
+        let after: Vec<_> = PREVIOUS.iter().map(|q| table(&con, q)).collect();
+        assert_eq!(after, before);
+        con.close();
+    }
+
+    #[test]
+    fn write_atomic_repeats_transaction_after_deadlock() {
+        let Some(db) = previous_import("import_affs_unit_retry") else {
+            return;
+        };
+        db.exec("create sequence fail_seq");
+        db.exec(
+            "create function fail_first() returns trigger language plpgsql as $$ begin \
+             if nextval('fail_seq') = 1 then raise exception 'simulated deadlock' using errcode = '40P01'; end if; \
+             return null; end $$",
+        );
+        db.exec("create trigger fail_first before insert on gha_actors_emails for each statement execute function fail_first()");
+        let con = db.conn();
+        let mut ctx = db.ctx.clone();
+        ctx.trials = vec![0];
+        let mut rows = new_import();
+        write_atomic(
+            &con,
+            &ctx,
+            &fixture_sql("import_affs/clean_affiliations.sql"),
+            &mut rows,
+            &["sha1".to_string(), "sha2".to_string()],
+        );
+        assert_eq!(
+            table(&con, "select last_value from fail_seq"),
+            vec![vec!["2"]]
+        );
+        assert_new_import(&con);
+        con.close();
     }
 }

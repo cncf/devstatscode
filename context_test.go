@@ -291,6 +291,7 @@ func TestInit(t *testing.T) {
 		CheckRunningFlag:         false,
 		CheckImportedSHA:         false,
 		OnlyCheckImportedSHA:     false,
+		AffsClean:                false,
 		SetRunningFlag:           false,
 		MaxRunningFlagAge:        defaultDur,
 		PropagateOnlyVar:         false,
@@ -1470,6 +1471,19 @@ func TestInit(t *testing.T) {
 				map[string]interface{}{
 					"CheckImportedSHA":     true,
 					"OnlyCheckImportedSHA": true,
+				},
+			),
+		},
+		{
+			"Clean affiliations import in a single transaction",
+			map[string]string{
+				"GHA2DB_AFFS_CLEAN": "1",
+			},
+			dynamicSetFields(
+				t,
+				defaultContext.CopyContext(),
+				map[string]interface{}{
+					"AffsClean": true,
 				},
 			),
 		},

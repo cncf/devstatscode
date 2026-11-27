@@ -3,6 +3,7 @@ package main
 import (
 	"crypto/sha256"
 	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"regexp"
@@ -13,6 +14,7 @@ import (
 
 	lib "github.com/cncf/devstatscode"
 	jsoniter "github.com/json-iterator/go"
+	"github.com/lib/pq"
 	yaml "gopkg.in/yaml.v2"
 )
 
@@ -364,6 +366,180 @@ func setImportedSHA(db *sql.DB, ctx *lib.Ctx, sha string) {
 	lib.ExecSQLWithErr(db, ctx, "insert into gha_imported_shas(sha) select "+lib.NValue(1)+" on conflict do nothing", sha)
 }
 
+// atomicBatch - rows per insert statement of the GHA2DB_AFFS_CLEAN transaction
+const atomicBatch = 1000
+
+// actorValue - gha_actors_emails/gha_actors_names row
+type actorValue struct {
+	actorID int
+	value   string
+}
+
+// affRow - gha_actors_affiliations row
+type affRow struct {
+	actorID  int
+	company  string
+	original string
+	from     time.Time
+	to       time.Time
+	source   string
+}
+
+// atomicRows - rows collected for the GHA2DB_AFFS_CLEAN transaction
+type atomicRows struct {
+	emails    []actorValue
+	names     []actorValue
+	companies []string
+	affs      []affRow
+}
+
+// sort makes the row kept among rows sharing a primary key independent of the threads order
+func (r *atomicRows) sort() {
+	for _, rows := range [][]actorValue{r.emails, r.names} {
+		rows := rows
+		sort.Slice(rows, func(i, j int) bool {
+			if rows[i].actorID != rows[j].actorID {
+				return rows[i].actorID < rows[j].actorID
+			}
+			return rows[i].value < rows[j].value
+		})
+	}
+	sort.Strings(r.companies)
+	sort.Slice(r.affs, func(i, j int) bool {
+		a, b := r.affs[i], r.affs[j]
+		if a.actorID != b.actorID {
+			return a.actorID < b.actorID
+		}
+		if a.company != b.company {
+			return a.company < b.company
+		}
+		if a.original != b.original {
+			return a.original < b.original
+		}
+		if !a.from.Equal(b.from) {
+			return a.from.Before(b.from)
+		}
+		if !a.to.Equal(b.to) {
+			return a.to.Before(b.to)
+		}
+		return a.source < b.source
+	})
+}
+
+// insertRowsSQL returns the insert of nRows rows of nCols columns that skips the existing rows
+func insertRowsSQL(into string, nCols, nRows int) string {
+	values := make([]string, nRows)
+	for i := range values {
+		values[i] = lib.NArray(nCols, i*nCols)
+	}
+	return lib.InsertIgnore("into " + into + " values" + strings.Join(values, ", "))
+}
+
+// insertRows inserts nRows rows in batches
+func insertRows(tx *sql.Tx, ctx *lib.Ctx, into string, nCols, nRows int, row func(int) []interface{}) error {
+	for from := 0; from < nRows; from += atomicBatch {
+		n := nRows - from
+		if n > atomicBatch {
+			n = atomicBatch
+		}
+		args := make([]interface{}, 0, n*nCols)
+		for i := from; i < from+n; i++ {
+			args = append(args, row(i)...)
+		}
+		if _, err := lib.ExecSQLTx(tx, ctx, insertRowsSQL(into, nCols, n), args...); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// writeAtomicTx runs the GHA2DB_AFFS_CLEAN transaction once, rolled back on any error
+func writeAtomicTx(con *sql.DB, ctx *lib.Ctx, cleanSQL string, rows *atomicRows, shas []string) (err error) {
+	tx, err := con.Begin()
+	if err != nil {
+		return
+	}
+	defer func() {
+		if err != nil {
+			_ = tx.Rollback()
+		}
+	}()
+	if _, err = lib.ExecSQLTx(tx, ctx, cleanSQL); err != nil {
+		return
+	}
+	err = insertRows(tx, ctx, "gha_actors_emails(actor_id, email)", 2, len(rows.emails), func(i int) []interface{} {
+		return []interface{}{rows.emails[i].actorID, rows.emails[i].value}
+	})
+	if err != nil {
+		return
+	}
+	err = insertRows(tx, ctx, "gha_actors_names(actor_id, name)", 2, len(rows.names), func(i int) []interface{} {
+		return []interface{}{rows.names[i].actorID, rows.names[i].value}
+	})
+	if err != nil {
+		return
+	}
+	err = insertRows(tx, ctx, "gha_companies(name)", 1, len(rows.companies), func(i int) []interface{} {
+		return []interface{}{rows.companies[i]}
+	})
+	if err != nil {
+		return
+	}
+	err = insertRows(
+		tx, ctx, "gha_actors_affiliations(actor_id, company_name, original_company_name, dt_from, dt_to, source)", 6, len(rows.affs),
+		func(i int) []interface{} {
+			a := rows.affs[i]
+			return []interface{}{a.actorID, a.company, a.original, a.from, a.to, a.source}
+		},
+	)
+	if err != nil {
+		return
+	}
+	for _, sha := range shas {
+		if _, err = lib.ExecSQLTx(tx, ctx, "insert into gha_imported_shas(sha) select "+lib.NValue(1)+" on conflict do nothing", sha); err != nil {
+			return
+		}
+	}
+	err = tx.Commit()
+	return
+}
+
+// writeAtomic - GHA2DB_AFFS_CLEAN: readers see the previous import until the commit and the new one after it
+// The complete transaction is repeated on serialization failures, deadlocks and lost connections
+func writeAtomic(con *sql.DB, ctx *lib.Ctx, cleanSQL string, rows *atomicRows, shas []string) {
+	rows.sort()
+	var lastErr error
+	for attempt := 0; ; attempt++ {
+		err := writeAtomicTx(con, ctx, cleanSQL, rows, shas)
+		if err == nil {
+			return
+		}
+		lastErr = err
+		var pqErr *pq.Error
+		if errors.As(err, &pqErr) && (pqErr.Code == "40001" || pqErr.Code == "40P01") {
+			fmt.Fprintf(
+				os.Stderr,
+				"PqError: code=%s, name=%s, detail=%s; retrying complete affiliations transaction\n",
+				pqErr.Code,
+				pqErr.Code.Name(),
+				pqErr.Detail,
+			)
+		} else {
+			status := lib.FatalOnError(err)
+			if status != lib.Retry && status != lib.Reconnect {
+				lib.Fatalf("unexpected affiliations transaction status %q: %v", status, err)
+			}
+		}
+		if attempt >= len(ctx.Trials) {
+			break
+		}
+		delay := ctx.Trials[attempt]
+		fmt.Fprintf(os.Stderr, "Will retry affiliations transaction after %d seconds...\n", delay)
+		time.Sleep(time.Duration(delay) * time.Second)
+	}
+	lib.Fatalf("affiliations transaction failed after %d attempts: %v", len(ctx.Trials)+1, lastErr)
+}
+
 func scoreCSD(csd *csData) (score float64) {
 	if csd.CountryID != nil && *csd.CountryID != "" {
 		score += 2.0
@@ -589,6 +765,20 @@ func importAffs(jsonFN string) int {
 	if ctx.DryRun {
 		lib.Printf("Exiting due to dry-run mode.\n")
 		return 2
+	}
+
+	// SQL of the GHA2DB_AFFS_CLEAN transaction, read before anything is written
+	var (
+		rows     atomicRows
+		cleanSQL string
+	)
+	if ctx.AffsClean {
+		bytes, err := lib.ReadFile(&ctx, dataPrefix+"scripts/clean_affiliations.sql")
+		lib.FatalOnError(err)
+		cleanSQL = string(bytes)
+		if strings.TrimSpace(cleanSQL) == "" {
+			lib.Fatalf("%sscripts/clean_affiliations.sql is empty", dataPrefix)
+		}
 	}
 
 	// Threads
@@ -891,10 +1081,17 @@ func importAffs(jsonFN string) int {
 			// And then in new API era 2015+ that actor was active too (so He/She will
 			// have entry with valid GitHub actor_id > 0)
 			for _, aid := range actIDs {
-				lib.ExecSQLWithErr(con, &ctx,
-					lib.InsertIgnore("into gha_actors_emails(actor_id, email) "+lib.NValues(2)),
-					lib.AnyArray{aid, maybeHide(lib.TruncToBytes(email, 120))}...,
-				)
+				if ctx.AffsClean {
+					row := actorValue{aid, maybeHide(lib.TruncToBytes(email, 120))}
+					lock()
+					rows.emails = append(rows.emails, row)
+					unlock()
+				} else {
+					lib.ExecSQLWithErr(con, &ctx,
+						lib.InsertIgnore("into gha_actors_emails(actor_id, email) "+lib.NValues(2)),
+						lib.AnyArray{aid, maybeHide(lib.TruncToBytes(email, 120))}...,
+					)
+				}
 				lock()
 				allEmails++
 				unlock()
@@ -948,10 +1145,17 @@ func importAffs(jsonFN string) int {
 			// One actor can have multiple names but...
 			// One name can also belong to multiple actors
 			for _, aid := range actIDs {
-				lib.ExecSQLWithErr(con, &ctx,
-					lib.InsertIgnore("into gha_actors_names(actor_id, name) "+lib.NValues(2)),
-					lib.AnyArray{aid, maybeHide(lib.TruncToBytes(name, 120))}...,
-				)
+				if ctx.AffsClean {
+					row := actorValue{aid, maybeHide(lib.TruncToBytes(name, 120))}
+					lock()
+					rows.names = append(rows.names, row)
+					unlock()
+				} else {
+					lib.ExecSQLWithErr(con, &ctx,
+						lib.InsertIgnore("into gha_actors_names(actor_id, name) "+lib.NValues(2)),
+						lib.AnyArray{aid, maybeHide(lib.TruncToBytes(name, 120))}...,
+					)
+				}
 				lock()
 				allNames++
 				unlock()
@@ -1104,18 +1308,25 @@ func importAffs(jsonFN string) int {
 		if l > 63 {
 			company = lib.StripUnicode(company[:32] + company[l-31:])
 		}
-		lib.ExecSQLWithErr(con, &ctx,
-			lib.InsertIgnore("into gha_companies(name) "+lib.NValues(1)),
-			lib.AnyArray{maybeHide(lib.TruncToBytes(company, 160))}...,
-		)
+		addCompany := func(name string) {
+			if ctx.AffsClean {
+				name = maybeHide(lib.TruncToBytes(name, 160))
+				lock()
+				rows.companies = append(rows.companies, name)
+				unlock()
+				return
+			}
+			lib.ExecSQLWithErr(con, &ctx,
+				lib.InsertIgnore("into gha_companies(name) "+lib.NValues(1)),
+				lib.AnyArray{maybeHide(lib.TruncToBytes(name, 160))}...,
+			)
+		}
+		addCompany(company)
 		lock()
 		mappedCompany := mapCompanyName(comMap, acqRules, stat, company)
 		unlock()
 		if mappedCompany != company {
-			lib.ExecSQLWithErr(con, &ctx,
-				lib.InsertIgnore("into gha_companies(name) "+lib.NValues(1)),
-				lib.AnyArray{maybeHide(lib.TruncToBytes(mappedCompany, 160))}...,
-			)
+			addCompany(mappedCompany)
 		}
 	}
 	if thrN > 1 {
@@ -1194,11 +1405,18 @@ func importAffs(jsonFN string) int {
 		dtTo := aff.To
 		source := lib.TruncToBytes(aff.Source, 30)
 		for _, aid := range actIDs {
-			lib.ExecSQLWithErr(con, &ctx,
-				lib.InsertIgnore(
-					"into gha_actors_affiliations(actor_id, company_name, original_company_name, dt_from, dt_to, source) "+lib.NValues(6)),
-				lib.AnyArray{aid, maybeHide(lib.TruncToBytes(mappedCompany, 160)), maybeHide(lib.TruncToBytes(company, 160)), dtFrom, dtTo, source}...,
-			)
+			if ctx.AffsClean {
+				row := affRow{aid, maybeHide(lib.TruncToBytes(mappedCompany, 160)), maybeHide(lib.TruncToBytes(company, 160)), dtFrom, dtTo, source}
+				lock()
+				rows.affs = append(rows.affs, row)
+				unlock()
+			} else {
+				lib.ExecSQLWithErr(con, &ctx,
+					lib.InsertIgnore(
+						"into gha_actors_affiliations(actor_id, company_name, original_company_name, dt_from, dt_to, source) "+lib.NValues(6)),
+					lib.AnyArray{aid, maybeHide(lib.TruncToBytes(mappedCompany, 160)), maybeHide(lib.TruncToBytes(company, 160)), dtFrom, dtTo, source}...,
+				)
+			}
 			lock()
 			addedAffs++
 			unlock()
@@ -1242,6 +1460,22 @@ func importAffs(jsonFN string) int {
 			continue
 		}
 		lib.Printf("Used mapping '%s' --> '%s'\n", company, data[0])
+	}
+
+	if ctx.AffsClean {
+		shas := []string{}
+		if ctx.CheckImportedSHA {
+			shas = append(shas, currentSHA)
+			if !ctx.SkipCompanyAcq {
+				shas = append(shas, currentSHA2)
+			}
+		}
+		writeAtomic(con, &ctx, cleanSQL, &rows, shas)
+		lib.Printf(
+			"Clean and import in a single transaction: emails: %d, names: %d, companies: %d, affiliations: %d\n",
+			len(rows.emails), len(rows.names), len(rows.companies), len(rows.affs),
+		)
+		return 0
 	}
 
 	// If check imported flag is set, then mark imported file

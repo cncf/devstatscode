@@ -30,7 +30,7 @@ the difference.
 | `merge_dbs`  | `cmd/merge_dbs`   | `cmd/merge_dbs`   | 4 / 49 (PostgreSQL)    |
 | `reconcile_dbs` | `cmd/reconcile_dbs` | `cmd/reconcile_dbs` | 14 (+6 lib) / 42 (PostgreSQL) |
 | `gha2db_sync` | `cmd/gha2db_sync` | `cmd/gha2db_sync` | 7 / 74 (PostgreSQL)   |
-| `import_affs` | `cmd/import_affs` | `cmd/import_affs` | 6 / 47 (PostgreSQL)   |
+| `import_affs` | `cmd/import_affs` | `cmd/import_affs` | 11 / 57 (PostgreSQL)  |
 | `calc_metric` | `cmd/calc_metric` | `cmd/calc_metric` | 6 / 98 (PostgreSQL)   |
 | `annotations` | `cmd/annotations` | `cmd/annotations` | 5 / 73 (PostgreSQL + git) |
 | `get_repos`  | `cmd/get_repos`   | `cmd/get_repos`   | 4 / 155 (PostgreSQL + git) |
@@ -925,7 +925,13 @@ one collation-dependent case is ignored on non-glibc PostgreSQL servers.
     hit: M` / `Non-acquired companies:` statistics), affiliations
     (`processRoll`: `< date` markers, quoted names, `Unknown`/`NotFound`
     placeholders, `Affiliations added up to:`), `GHA2DB_ST` / `GHA2DB_NCPUS`
-    (≤10 workers), `Time:`.
+    (≤10 workers), `Time:`. `GHA2DB_AFFS_CLEAN` collects the rows of
+    `gha_actors_emails`, `gha_actors_names`, `gha_companies` and
+    `gha_actors_affiliations` and writes them in one transaction (sorted,
+    1000 rows per insert) after `scripts/clean_affiliations.sql`, together
+    with the imported SHAs; the complete transaction is repeated on SQLSTATE
+    40001/40P01 and on the retry/reconnect conditions (`GHA2DB_TRIALS`),
+    `Clean and import in a single transaction: …` summary line.
   * Go⇄Rust tests: `cmd/import_affs/tests/compat.rs` — 46 scenarios on scratch
     databases (the six tables' DDL from `structure`), probe JSON, the real
     `util_json/test_affs.json` + `companies.yaml` (ST and MT), two-phase runs
@@ -938,7 +944,15 @@ one collation-dependent case is ignored on non-glibc PostgreSQL servers.
     chains, markers/quotes in affiliations, JSON key/null handling,
     idempotent re-imports, deterministic tie-breaking (several names /
     equally long affiliation definitions for one login, imported twice),
-    names longer than the 120-byte column / hidden names re-imported.
+    names longer than the 120-byte column / hidden names re-imported, and 10
+    `GHA2DB_AFFS_CLEAN` scenarios: on an empty database the same database
+    and output as the plain import (ST and MT), a previous import replaced
+    exactly as by `clean_affiliations.sql` + plain import (`origin = 1` rows
+    kept, also after a login got another actor id), an error or exhausted
+    retries leave the previous import complete, a deadlock repeats the
+    transaction, batches over 1000 rows, a missing or empty clean file is
+    fatal before any write, and a concurrent session reads the complete
+    previous import until the commit.
     Compared: exit code, stdout (`Time:` masked; the per-company statistics
     and `gone too deep` lines as a multiset), the `Error:`/`PqError:` stderr
     lines and all six tables — byte for byte, including `gha_actors.name`.

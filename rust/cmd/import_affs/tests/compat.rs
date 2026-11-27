@@ -27,6 +27,8 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use devstats_compat::pg::{self as cpg, TestDb};
 use devstats_compat::{fixture, go_binary, run, rust_binary, Invocation, Outcome};
@@ -137,6 +139,11 @@ struct Case {
     /// Compare the `Error: '…'` lines (off when their wording legitimately
     /// differs).
     compare_errors: bool,
+    /// Put `scripts/clean_affiliations.sql` (`GHA2DB_AFFS_CLEAN`) into the
+    /// scratch directory.
+    clean_file: bool,
+    /// Its content instead of the real file.
+    clean_sql: Option<&'static str>,
 }
 
 impl Case {
@@ -155,6 +162,8 @@ impl Case {
             steps: vec![Step::Run(Vec::new())],
             sorted: false,
             compare_errors: true,
+            clean_file: false,
+            clean_sql: None,
         }
     }
     fn json(mut self, j: Json) -> Self {
@@ -208,6 +217,11 @@ impl Case {
     fn code_only_errors(mut self) -> Self {
         self.compare_errors = false;
         self
+    }
+    /// `GHA2DB_AFFS_CLEAN=1` with the clean SQL file in place.
+    fn clean(mut self) -> Self {
+        self.clean_file = true;
+        self.env("GHA2DB_AFFS_CLEAN", "1")
     }
 }
 
@@ -371,6 +385,16 @@ fn run_side(bin: &Path, case: &Case, suffix: &str) -> Option<Side> {
     if let Some(csv) = case.hide {
         fs::create_dir_all(dir.path().join("hide")).unwrap();
         fs::write(dir.path().join("hide/hide.csv"), csv).unwrap();
+    }
+    if case.clean_file {
+        let to = dir.path().join("scripts/clean_affiliations.sql");
+        fs::create_dir_all(to.parent().unwrap()).unwrap();
+        match case.clean_sql {
+            Some(sql) => fs::write(to, sql).unwrap(),
+            None => {
+                fs::copy(fixture("import_affs/clean_affiliations.sql"), to).unwrap();
+            }
+        }
     }
     let expand = |s: &str| s.replace("{dir}", &dir_str);
     let mut env: Vec<(String, String)> = db
@@ -1713,4 +1737,483 @@ fn reimport_is_idempotent() {
     assert_eq!(rs.count("gha_actors"), 19);
     assert_eq!(rs.count("gha_actors_affiliations"), 31);
     assert_eq!(rs.count("gha_companies"), 18);
+}
+
+// ---------------------------------------------------------------------------
+// GHA2DB_AFFS_CLEAN: the clean and the import in one transaction
+// ---------------------------------------------------------------------------
+
+/// The tables `scripts/clean_affiliations.sql` empties and the import fills.
+const REPLACED: &[&str] = &[
+    "gha_actors_affiliations",
+    "gha_actors_emails",
+    "gha_actors_names",
+    "gha_companies",
+];
+
+/// The four statements of `scripts/clean_affiliations.sql`.
+const CLEAN_SQL: &[&str] = &[
+    "delete from gha_actors_emails where origin = 0",
+    "delete from gha_actors_names where origin = 0",
+    "delete from gha_actors_affiliations",
+    "delete from gha_companies",
+];
+
+const USERS_V1: &str = r#"[{"login":"alice","email":"alice!example.com","affiliation":"Acme < 2020-01-01, Beta","source":"user","name":"Alice"},
+ {"login":"bob","email":"bob!example.com","affiliation":"Gamma","source":"user","name":"Bob"}]"#;
+
+/// `bob` is gone, `alice` has another email and another second company.
+const USERS_V2: &str = r#"[{"login":"alice","email":"alice2!example.com","affiliation":"Acme < 2021-06-01, Delta","source":"user","name":"Alice"}]"#;
+
+/// One company, so the plain import fails at the same statement on both sides.
+const USERS_DELTA: &str = r#"[{"login":"alice","email":"alice2!example.com","affiliation":"Delta","source":"user","name":"Alice"}]"#;
+
+/// Rows a sync leaves behind between two imports: an email and a name with
+/// `origin = 1` (they must survive the clean).
+const SYNC_ROWS_SQL: &[&str] = &[
+    "update gha_actors_emails set origin = 1 where email = 'bob@example.com'",
+    "insert into gha_actors_names(actor_id, name, origin) select id, 'Alice From Commits', 1 from gha_actors where login = 'alice'",
+];
+
+fn summary(emails: usize, names: usize, companies: usize, affiliations: usize) -> String {
+    format!(
+        "Clean and import in a single transaction: emails: {emails}, names: {names}, companies: {companies}, affiliations: {affiliations}"
+    )
+}
+
+fn replaced(side: &Side) -> BTreeMap<String, Vec<Vec<String>>> {
+    side.data()
+        .into_iter()
+        .filter(|(t, _)| REPLACED.contains(&t.as_str()))
+        .collect()
+}
+
+/// What the database must hold after `USERS_V1`, `SYNC_ROWS_SQL` and a clean
+/// import of `USERS_V2`.
+fn assert_v2(side: &Side) {
+    assert_eq!(
+        side.query("select a.login, e.email, e.origin from gha_actors_emails e, gha_actors a where a.id = e.actor_id order by 1, 2"),
+        vec![
+            vec!["alice", "alice2@example.com", "0"],
+            vec!["bob", "bob@example.com", "1"]
+        ]
+    );
+    assert_eq!(
+        side.query("select a.login, n.name, n.origin from gha_actors_names n, gha_actors a where a.id = n.actor_id order by 1, 2"),
+        vec![
+            vec!["alice", "Alice", "0"],
+            vec!["alice", "Alice From Commits", "1"]
+        ]
+    );
+    assert_eq!(
+        side.column("gha_companies", "name", "name"),
+        vec!["Acme", "Delta"]
+    );
+    assert_eq!(
+        side.query("select a.login, f.company_name, f.original_company_name, to_char(f.dt_from, 'YYYY-MM-DD'), to_char(f.dt_to, 'YYYY-MM-DD'), f.source from gha_actors_affiliations f, gha_actors a where a.id = f.actor_id order by 1, 4"),
+        vec![
+            vec!["alice", "Acme", "Acme", "1900-01-01", "2021-06-01", "user"],
+            vec!["alice", "Delta", "Delta", "2021-06-01", "2100-01-01", "user"]
+        ]
+    );
+    assert_eq!(
+        side.column("gha_actors", "login", "login"),
+        vec!["alice", "bob"]
+    );
+}
+
+/// What the database holds after `USERS_V1` and `SYNC_ROWS_SQL`.
+fn assert_v1(side: &Side) {
+    assert_eq!(
+        side.query("select a.login, e.email, e.origin from gha_actors_emails e, gha_actors a where a.id = e.actor_id order by 1, 2"),
+        vec![
+            vec!["alice", "alice@example.com", "0"],
+            vec!["bob", "bob@example.com", "1"]
+        ]
+    );
+    assert_eq!(
+        side.query("select a.login, n.name, n.origin from gha_actors_names n, gha_actors a where a.id = n.actor_id order by 1, 2"),
+        vec![
+            vec!["alice", "Alice", "0"],
+            vec!["alice", "Alice From Commits", "1"],
+            vec!["bob", "Bob", "0"]
+        ]
+    );
+    assert_eq!(
+        side.column("gha_companies", "name", "name"),
+        vec!["Acme", "Beta", "Gamma"]
+    );
+    assert_eq!(
+        side.query("select a.login, f.company_name, to_char(f.dt_from, 'YYYY-MM-DD'), to_char(f.dt_to, 'YYYY-MM-DD') from gha_actors_affiliations f, gha_actors a where a.id = f.actor_id order by 1, 3"),
+        vec![
+            vec!["alice", "Acme", "1900-01-01", "2020-01-01"],
+            vec!["alice", "Beta", "2020-01-01", "2100-01-01"],
+            vec!["bob", "Gamma", "1900-01-01", "2100-01-01"]
+        ]
+    );
+}
+
+/// On an empty database the clean changes nothing: the same database and
+/// the same lines as the plain import, plus the transaction summary.
+#[test]
+fn clean_import_on_empty_database_matches_plain() {
+    for (plain, clean, threads) in [
+        ("clean_empty_ref_st", "clean_empty_st", "1"),
+        ("clean_empty_ref_mt", "clean_empty_mt", "4"),
+    ] {
+        let plain = Case::new(plain)
+            .json(Json::Fixture("test_affs.json"))
+            .threads(threads);
+        let clean = Case::new(clean)
+            .json(Json::Fixture("test_affs.json"))
+            .threads(threads)
+            .clean();
+        let Some(p) = both(&plain) else {
+            return;
+        };
+        let c = both(&clean).unwrap();
+        assert_eq!(c.outs[0].code(), 0);
+        let summary = summary(5, 10, 18, 31);
+        c.expect_line(0, &summary);
+        let (mut c_ordered, c_unordered) = c.stdout(0, threads != "1");
+        let (p_ordered, mut p_unordered) = p.stdout(0, threads != "1");
+        if threads == "1" {
+            c_ordered.retain(|l| *l != summary);
+        } else {
+            p_unordered.push(summary);
+            p_unordered.sort();
+        }
+        assert_eq!(c_ordered, p_ordered);
+        assert_eq!(c_unordered, p_unordered);
+        assert_eq!(c.data(), p.data());
+        assert_eq!(c.count("gha_actors_affiliations"), 31);
+    }
+}
+
+/// The previous import is replaced exactly as by
+/// `scripts/clean_affiliations.sql` followed by a plain import: rows with
+/// `origin = 1` stay, the new SHA is recorded.
+#[test]
+fn clean_import_replaces_previous_import() {
+    let mut steps = vec![Step::Run(Vec::new())];
+    steps.extend(SYNC_ROWS_SQL.iter().map(|s| Step::Sql(s)));
+    steps.push(Step::Json(USERS_V2));
+    let mut plain_steps = steps.clone();
+    plain_steps.extend(CLEAN_SQL.iter().map(|s| Step::Sql(s)));
+    plain_steps.push(Step::Run(Vec::new()));
+    steps.push(Step::Run(Vec::new()));
+    let plain = Case::new("clean_replace_ref")
+        .json(Json::Inline(USERS_V1))
+        .env("GHA2DB_CHECK_IMPORTED_SHA", "1")
+        .steps(plain_steps);
+    let clean = Case::new("clean_replace")
+        .json(Json::Inline(USERS_V1))
+        .env("GHA2DB_CHECK_IMPORTED_SHA", "1")
+        .clean()
+        .steps(steps);
+    let Some(p) = both(&plain) else {
+        return;
+    };
+    let c = both(&clean).unwrap();
+    assert_eq!(c.outs[0].code(), 0);
+    assert_eq!(c.outs[1].code(), 0);
+    c.expect_line(0, &summary(2, 2, 3, 3));
+    c.expect_line(1, &summary(1, 1, 2, 2));
+    assert_v2(&c);
+    assert_eq!(c.data(), p.data());
+    // both JSON versions and the YAML
+    assert_eq!(c.count("gha_imported_shas"), 3);
+}
+
+/// A login got another actor id between two imports of the same file: both
+/// ids get the rows, as with the clean SQL followed by a plain import.
+#[test]
+fn clean_import_after_login_got_another_actor_id() {
+    let mut steps = vec![
+        Step::Run(Vec::new()),
+        Step::Sql("insert into gha_actors(id, login) values (4242, 'alice')"),
+    ];
+    let mut plain_steps = steps.clone();
+    plain_steps.extend(CLEAN_SQL.iter().map(|s| Step::Sql(s)));
+    plain_steps.push(Step::Run(Vec::new()));
+    steps.push(Step::Run(Vec::new()));
+    let plain = Case::new("clean_new_id_ref")
+        .json(Json::Inline(USERS_V1))
+        .steps(plain_steps);
+    let clean = Case::new("clean_new_id")
+        .json(Json::Inline(USERS_V1))
+        .clean()
+        .steps(steps);
+    let Some(p) = both(&plain) else {
+        return;
+    };
+    let c = both(&clean).unwrap();
+    assert_eq!(c.outs[1].code(), 0);
+    c.expect_line(1, &summary(3, 3, 3, 5));
+    assert_eq!(
+        c.query("select e.email, n.name from gha_actors_emails e, gha_actors_names n where e.actor_id = 4242 and n.actor_id = 4242"),
+        vec![vec!["alice@example.com", "Alice"]]
+    );
+    assert_eq!(
+        c.query(
+            "select company_name from gha_actors_affiliations where actor_id = 4242 order by dt_from"
+        ),
+        vec![vec!["Acme"], vec!["Beta"]]
+    );
+    assert_eq!(c.count("gha_actors_affiliations"), 5);
+    assert_eq!(c.data(), p.data());
+}
+
+/// An error inside the transaction rolls everything back: the previous
+/// import stays complete and the new SHA is not recorded. The clean SQL
+/// followed by a plain import leaves the tables cleaned after the same error.
+#[test]
+fn clean_import_failure_keeps_previous_import() {
+    let mut steps = vec![Step::Run(Vec::new())];
+    steps.extend(SYNC_ROWS_SQL.iter().map(|s| Step::Sql(s)));
+    steps.push(Step::Sql(
+        "alter table gha_companies add constraint no_delta check (name <> 'Delta')",
+    ));
+    let mut plain_steps = steps.clone();
+    plain_steps.push(Step::Json(USERS_DELTA));
+    plain_steps.extend(CLEAN_SQL.iter().map(|s| Step::Sql(s)));
+    plain_steps.push(Step::Run(Vec::new()));
+    steps.push(Step::Json(USERS_V2));
+    steps.push(Step::Run(Vec::new()));
+    let clean = Case::new("clean_fail")
+        .json(Json::Inline(USERS_V1))
+        .env("GHA2DB_CHECK_IMPORTED_SHA", "1")
+        .clean()
+        .steps(steps);
+    let Some(c) = both(&clean) else {
+        return;
+    };
+    assert_eq!(c.outs[1].code(), 2);
+    assert_eq!(
+        c.error(1).unwrap(),
+        "pq: new row for relation \"gha_companies\" violates check constraint \"no_delta\""
+    );
+    assert!(!c.lines(1).iter().any(|l| l.starts_with("Clean and import")));
+    assert_v1(&c);
+    assert_eq!(c.count("gha_imported_shas"), 2);
+
+    let plain = Case::new("clean_fail_ref")
+        .json(Json::Inline(USERS_V1))
+        .env("GHA2DB_CHECK_IMPORTED_SHA", "1")
+        .steps(plain_steps);
+    let p = both(&plain).unwrap();
+    assert_eq!(p.outs[1].code(), 2);
+    assert_eq!(p.count("gha_actors_affiliations"), 0);
+}
+
+/// The clean SQL is read before the first write.
+#[test]
+fn clean_import_missing_sql_is_fatal_before_writing() {
+    let case = Case::new("clean_no_sql").env("GHA2DB_AFFS_CLEAN", "1");
+    let Some(rs) = both(&case) else {
+        return;
+    };
+    assert_eq!(rs.outs[0].code(), 2);
+    assert_eq!(
+        rs.error(0).unwrap(),
+        "open ./scripts/clean_affiliations.sql: no such file or directory"
+    );
+    assert_eq!(rs.count("gha_actors"), 0);
+}
+
+/// An empty clean file would turn the clean import into a plain one.
+#[test]
+fn clean_import_empty_sql_is_fatal_before_writing() {
+    for (name, content) in [("clean_sql_empty", ""), ("clean_sql_blank", " \n\t\n")] {
+        let mut case = Case::new(name).clean();
+        case.clean_sql = Some(content);
+        let Some(rs) = both(&case) else {
+            return;
+        };
+        assert_eq!(rs.outs[0].code(), 2);
+        assert_eq!(
+            rs.error(0).unwrap(),
+            "./scripts/clean_affiliations.sql is empty"
+        );
+        assert_eq!(rs.count("gha_actors"), 0);
+    }
+}
+
+/// More rows than one insert statement holds (1000): nothing is lost at the
+/// batch boundaries.
+#[test]
+fn clean_import_batches() {
+    let users: Vec<String> = (0..1201)
+        .map(|i| {
+            format!(
+                r#"{{"login":"user{i}","email":"user{i}!example.com","affiliation":"Company {i}","source":"user","name":"User {i}"}}"#
+            )
+        })
+        .collect();
+    let json = leak(&format!("[{}]", users.join(",\n")));
+    let plain = Case::new("clean_batches_ref")
+        .json(Json::Inline(json))
+        .threads("4");
+    let clean = Case::new("clean_batches")
+        .json(Json::Inline(json))
+        .threads("4")
+        .clean();
+    let Some(p) = both(&plain) else {
+        return;
+    };
+    let c = both(&clean).unwrap();
+    assert_eq!(c.outs[0].code(), 0);
+    c.expect_line(0, &summary(1201, 1201, 1201, 1201));
+    for t in REPLACED {
+        assert_eq!(c.count(t), 1201, "{t}");
+    }
+    assert_eq!(c.data(), p.data());
+}
+
+/// A statement trigger on `gha_companies` raising SQLSTATE 40P01 (deadlock)
+/// while the sequence `fail_seq` is at most `failures`: sequences are not
+/// rolled back, so every attempt of the transaction counts.
+fn deadlock_trigger(failures: u32) -> Vec<Step> {
+    vec![
+        Step::Sql("create sequence fail_seq"),
+        Step::Sql(leak(&format!(
+            "create function fail_first() returns trigger language plpgsql as $$ begin if nextval('fail_seq') <= {failures} then raise exception 'simulated deadlock' using errcode = '40P01'; end if; return null; end $$"
+        ))),
+        Step::Sql("create trigger fail_first before insert on gha_companies for each statement execute function fail_first()"),
+    ]
+}
+
+/// A deadlock (or serialization failure) aborts the transaction: all of it
+/// is run again, `GHA2DB_TRIALS` gives the waits.
+#[test]
+fn clean_import_is_repeated_after_deadlock() {
+    let mut steps = vec![Step::Run(Vec::new())];
+    steps.extend(SYNC_ROWS_SQL.iter().map(|s| Step::Sql(s)));
+    steps.extend(deadlock_trigger(1));
+    steps.push(Step::Json(USERS_V2));
+    steps.push(Step::Run(vec![("GHA2DB_TRIALS", "0")]));
+    let case = Case::new("clean_retry")
+        .json(Json::Inline(USERS_V1))
+        .env("GHA2DB_CHECK_IMPORTED_SHA", "1")
+        .clean()
+        .steps(steps);
+    let Some(rs) = both(&case) else {
+        return;
+    };
+    assert_eq!(rs.outs[1].code(), 0);
+    assert_eq!(
+        rs.stderr_lines(1),
+        vec!["PqError: code=40P01, name=deadlock_detected, detail=; retrying complete affiliations transaction"]
+    );
+    assert_eq!(rs.query("select last_value from fail_seq"), vec![vec!["2"]]);
+    assert_v2(&rs);
+    assert_eq!(rs.count("gha_imported_shas"), 3);
+}
+
+/// When every attempt fails the import ends with an error and the previous
+/// import is still complete.
+#[test]
+fn clean_import_gives_up_after_trials() {
+    let mut steps = vec![Step::Run(Vec::new())];
+    steps.extend(SYNC_ROWS_SQL.iter().map(|s| Step::Sql(s)));
+    steps.extend(deadlock_trigger(1000));
+    steps.push(Step::Json(USERS_V2));
+    steps.push(Step::Run(vec![("GHA2DB_TRIALS", "0")]));
+    let case = Case::new("clean_retry_fail")
+        .json(Json::Inline(USERS_V1))
+        .env("GHA2DB_CHECK_IMPORTED_SHA", "1")
+        .clean()
+        .steps(steps);
+    let Some(rs) = both(&case) else {
+        return;
+    };
+    assert_eq!(rs.outs[1].code(), 2);
+    assert_eq!(
+        rs.error(1).unwrap(),
+        "affiliations transaction failed after 2 attempts: pq: simulated deadlock"
+    );
+    assert_eq!(rs.query("select last_value from fail_seq"), vec![vec!["2"]]);
+    assert_v1(&rs);
+    assert_eq!(rs.count("gha_imported_shas"), 2);
+}
+
+/// The environment `run_side` gives a run of `case` in `side`.
+fn side_env(side: &Side, case: &Case) -> Vec<(String, String)> {
+    let mut env: Vec<(String, String)> = side
+        .db
+        .env()
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+    env.push(("GHA2DB_LOCAL".into(), "1".into()));
+    for (k, v) in &case.env {
+        env.retain(|(key, _)| key != k);
+        env.push((k.to_string(), v.to_string()));
+    }
+    env
+}
+
+/// Readers see the previous import, complete, until the transaction commits:
+/// a session holding `gha_imported_shas` makes the import wait at its last
+/// statement (the SHA record), after the clean and every insert.
+fn previous_import_is_visible_until_commit(bin: &Path, suffix: &str) -> Option<()> {
+    let mut steps = vec![Step::Run(Vec::new())];
+    steps.extend(SYNC_ROWS_SQL.iter().map(|s| Step::Sql(s)));
+    steps.push(Step::Json(USERS_V2));
+    let case = Case::new("clean_visible")
+        .json(Json::Inline(USERS_V1))
+        .env("GHA2DB_CHECK_IMPORTED_SHA", "1")
+        .clean()
+        .steps(steps);
+    let side = run_side(bin, &case, suffix)?;
+    assert_eq!(side.outs[0].code(), 0);
+    assert_v1(&side);
+    let before = replaced(&side);
+
+    let blocker = side.db.conn();
+    let mut tx = blocker.begin().unwrap();
+    tx.exec("lock table gha_imported_shas in share mode", &[])
+        .unwrap();
+
+    let mut inv = Invocation::new().cwd(PathBuf::from(&side.dir_str));
+    for (k, v) in side_env(&side, &case) {
+        inv = inv.env(leak(&k), leak(&v));
+    }
+    let bin = bin.to_path_buf();
+    let import = thread::spawn(move || run(&bin, &inv));
+
+    let waiting = "select count(*) from pg_locks l, pg_class c where c.oid = l.relation and c.relname = 'gha_imported_shas' and not l.granted and l.database = (select oid from pg_database where datname = current_database())";
+    let started = Instant::now();
+    while side.query(waiting) != vec![vec!["1"]] {
+        assert!(
+            !import.is_finished(),
+            "the import ended without waiting for the lock"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(120),
+            "the import never reached its last statement"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(replaced(&side), before);
+    assert_v1(&side);
+    assert_eq!(side.count("gha_imported_shas"), 2);
+
+    tx.commit().unwrap();
+    blocker.close();
+    let out = import.join().unwrap();
+    assert_eq!(out.code(), 0, "{}", out.stderr_str());
+    assert_v2(&side);
+    assert_eq!(side.count("gha_imported_shas"), 3);
+    Some(())
+}
+
+#[test]
+fn clean_import_keeps_previous_import_visible_until_commit() {
+    if previous_import_is_visible_until_commit(&rust_bin(), "rs").is_none() {
+        return;
+    }
+    if let Some(go) = go_bin() {
+        previous_import_is_visible_until_commit(&go, "go").unwrap();
+    }
 }
