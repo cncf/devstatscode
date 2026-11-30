@@ -30,7 +30,7 @@ the difference.
 | `merge_dbs`  | `cmd/merge_dbs`   | `cmd/merge_dbs`   | 4 / 49 (PostgreSQL)    |
 | `reconcile_dbs` | `cmd/reconcile_dbs` | `cmd/reconcile_dbs` | 14 (+6 lib) / 42 (PostgreSQL) |
 | `gha2db_sync` | `cmd/gha2db_sync` | `cmd/gha2db_sync` | 7 / 74 (PostgreSQL)   |
-| `import_affs` | `cmd/import_affs` | `cmd/import_affs` | 11 / 57 (PostgreSQL)  |
+| `import_affs` | `cmd/import_affs` | `cmd/import_affs` | 18 / 63 (PostgreSQL)  |
 | `calc_metric` | `cmd/calc_metric` | `cmd/calc_metric` | 6 / 98 (PostgreSQL)   |
 | `annotations` | `cmd/annotations` | `cmd/annotations` | 5 / 73 (PostgreSQL + git) |
 | `get_repos`  | `cmd/get_repos`   | `cmd/get_repos`   | 4 / 155 (PostgreSQL + git) |
@@ -932,6 +932,20 @@ one collation-dependent case is ignored on non-glibc PostgreSQL servers.
     with the imported SHAs; the complete transaction is repeated on SQLSTATE
     40001/40P01 and on the retry/reconnect conditions (`GHA2DB_TRIALS`),
     `Clean and import in a single transaction: …` summary line.
+    What an import changed is logged: `Added actor: <login>` and
+    `Updated actor: <login>: <columns that differed>` after the actors
+    summary, and at the end `Changes: emails: A -> B, names: …, companies: …,
+    affiliations: …`, `Changes: added companies: N, removed companies: N,
+    actors with changed affiliations: N`, `Added company:` / `Removed
+    company:` and `Changed affiliations: <login> (<actor id>): '<before>' ->
+    '<after>'` (`company < date, …, company [sources]`, built by PostgreSQL)
+    — every list sorted, at most 100 lines, then `… not listed: N`. The
+    tables are read before the first write (`GHA2DB_AFFS_CLEAN`: right before
+    the transaction) and after the last one. The report is best effort: its
+    queries run in transactions of their own with a lock timeout (10 s) and
+    a statement timeout (60 s), and neither a failed query nor a panic in it
+    fails the import (`Cannot report changes: …` on stderr, exit code and
+    tables as without the report).
   * Go⇄Rust tests: `cmd/import_affs/tests/compat.rs` — 46 scenarios on scratch
     databases (the six tables' DDL from `structure`), probe JSON, the real
     `util_json/test_affs.json` + `companies.yaml` (ST and MT), two-phase runs
@@ -952,7 +966,11 @@ one collation-dependent case is ignored on non-glibc PostgreSQL servers.
     retries leave the previous import complete, a deadlock repeats the
     transaction, batches over 1000 rows, a missing or empty clean file is
     fatal before any write, and a concurrent session reads the complete
-    previous import until the commit.
+    previous import until the commit; 6 scenarios of the report of changes:
+    a plain and a `GHA2DB_AFFS_CLEAN` import of a changed file (and of the
+    same file again), lists over 100 lines (multi-threaded), hidden logins
+    and updated actors, a known login with a new actor id, and a failed
+    report query that leaves the import untouched.
     Compared: exit code, stdout (`Time:` masked; the per-company statistics
     and `gone too deep` lines as a multiset), the `Error:`/`PqError:` stderr
     lines and all six tables — byte for byte, including `gha_actors.name`.

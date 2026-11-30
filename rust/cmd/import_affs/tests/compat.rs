@@ -2217,3 +2217,392 @@ fn clean_import_keeps_previous_import_visible_until_commit() {
         previous_import_is_visible_until_commit(&go, "go").unwrap();
     }
 }
+
+// ---------------------------------------------------------------------------
+// The report of changes
+// ---------------------------------------------------------------------------
+
+const ANON_BOB: &str = "anon-48181acd22b3edaebc8a447868a7df7ce629920a";
+
+/// The id of the only actor with `login`.
+fn actor_id(side: &Side, login: &str) -> String {
+    let ids = side.query(&format!(
+        "select id from gha_actors where login = '{login}' order by id"
+    ));
+    assert_eq!(ids.len(), 1, "{login}: {ids:?}");
+    ids[0][0].clone()
+}
+
+/// The lines of run `i` that say what the import changed, as printed.
+fn change_lines(side: &Side, i: usize) -> Vec<String> {
+    side.outs[i]
+        .stdout_str()
+        .lines()
+        .filter(|l| {
+            [
+                "Added actor: ",
+                "Added actors not listed: ",
+                "Updated actor: ",
+                "Updated actors not listed: ",
+                "Changes: ",
+                "Added company: ",
+                "Added companies not listed: ",
+                "Removed company: ",
+                "Removed companies not listed: ",
+                "Changed affiliations",
+            ]
+            .iter()
+            .any(|p| l.starts_with(p))
+        })
+        .map(str::to_string)
+        .collect()
+}
+
+/// `Changed affiliations` lines in the order of the report: by actor id.
+fn by_actor_id(mut lines: Vec<(&String, String)>) -> Vec<String> {
+    lines.sort_by_key(|(id, _)| id.parse::<i64>().unwrap());
+    lines.into_iter().map(|(_, line)| line).collect()
+}
+
+/// The first import of `USERS_V1` into an empty database.
+fn first_import_changes(alice: &String, bob: &String) -> Vec<String> {
+    let mut expected: Vec<String> = [
+        "Added actor: alice",
+        "Added actor: bob",
+        "Changes: emails: 0 -> 2, names: 0 -> 2, companies: 0 -> 3, affiliations: 0 -> 3",
+        "Changes: added companies: 3, removed companies: 0, actors with changed affiliations: 2",
+        "Added company: Acme",
+        "Added company: Beta",
+        "Added company: Gamma",
+    ]
+    .iter()
+    .map(|l| l.to_string())
+    .collect();
+    expected.extend(by_actor_id(vec![
+        (
+            alice,
+            format!(
+                "Changed affiliations: alice ({alice}): '' -> 'Acme < 2020-01-01, Beta [user]'"
+            ),
+        ),
+        (
+            bob,
+            format!("Changed affiliations: bob ({bob}): '' -> 'Gamma [user]'"),
+        ),
+    ]));
+    expected
+}
+
+/// A plain import says which actors it added and what it changed in the
+/// tables; without the clean the previous rows stay.
+#[test]
+fn changes_are_reported() {
+    let case = Case::new("changes_plain")
+        .json(Json::Inline(USERS_V1))
+        .steps(vec![
+            Step::Run(Vec::new()),
+            Step::Json(USERS_V2),
+            Step::Run(Vec::new()),
+        ]);
+    let Some(rs) = both(&case) else {
+        return;
+    };
+    assert_eq!(rs.outs[0].code(), 0);
+    assert_eq!(rs.outs[1].code(), 0);
+    let (alice, bob) = (actor_id(&rs, "alice"), actor_id(&rs, "bob"));
+    assert_eq!(change_lines(&rs, 0), first_import_changes(&alice, &bob));
+    assert_eq!(
+        change_lines(&rs, 1),
+        vec![
+            "Changes: emails: 2 -> 3, names: 2 -> 2, companies: 3 -> 4, affiliations: 3 -> 5".to_string(),
+            "Changes: added companies: 1, removed companies: 0, actors with changed affiliations: 1".to_string(),
+            "Added company: Delta".to_string(),
+            format!("Changed affiliations: alice ({alice}): 'Acme < 2020-01-01, Beta [user]' -> 'Acme < 2020-01-01, Acme < 2021-06-01, Beta, Delta [user]'"),
+        ]
+    );
+    // the added actors follow their count, the changes end the output
+    for i in 0..2 {
+        let out = rs.outs[i].stdout_str();
+        let raw: Vec<&str> = out.lines().collect();
+        let n = raw.len();
+        assert!(raw[n - 1].starts_with("Time: "), "{raw:#?}");
+        assert!(raw[n - 2].starts_with("Changed affiliations: "), "{raw:#?}");
+    }
+    let out = rs.outs[0].stdout_str();
+    let raw: Vec<&str> = out.lines().collect();
+    let at = raw
+        .iter()
+        .position(|l| l.starts_with("Added actors: 2, "))
+        .unwrap();
+    assert_eq!(raw[at + 1], "Added actor: alice");
+    assert_eq!(raw[at + 2], "Added actor: bob");
+}
+
+/// `GHA2DB_AFFS_CLEAN`: what the transaction replaced — the companies that
+/// are gone, the actors that lost their affiliations; a second import of the
+/// same file changes nothing.
+#[test]
+fn changes_are_reported_for_clean_import() {
+    let mut steps = vec![Step::Run(Vec::new())];
+    steps.extend(SYNC_ROWS_SQL.iter().map(|s| Step::Sql(s)));
+    steps.push(Step::Json(USERS_V2));
+    steps.push(Step::Run(Vec::new()));
+    steps.push(Step::Run(Vec::new()));
+    let case = Case::new("changes_clean")
+        .json(Json::Inline(USERS_V1))
+        .clean()
+        .steps(steps);
+    let Some(rs) = both(&case) else {
+        return;
+    };
+    for i in 0..3 {
+        assert_eq!(rs.outs[i].code(), 0);
+    }
+    assert_v2(&rs);
+    let (alice, bob) = (actor_id(&rs, "alice"), actor_id(&rs, "bob"));
+    assert_eq!(change_lines(&rs, 0), first_import_changes(&alice, &bob));
+    // the email and the name with origin = 1 stay and are counted
+    let mut expected: Vec<String> = [
+        "Changes: emails: 2 -> 2, names: 3 -> 2, companies: 3 -> 2, affiliations: 3 -> 2",
+        "Changes: added companies: 1, removed companies: 2, actors with changed affiliations: 2",
+        "Added company: Delta",
+        "Removed company: Beta",
+        "Removed company: Gamma",
+    ]
+    .iter()
+    .map(|l| l.to_string())
+    .collect();
+    expected.extend(by_actor_id(vec![
+        (
+            &alice,
+            format!("Changed affiliations: alice ({alice}): 'Acme < 2020-01-01, Beta [user]' -> 'Acme < 2021-06-01, Delta [user]'"),
+        ),
+        (
+            &bob,
+            format!("Changed affiliations: bob ({bob}): 'Gamma [user]' -> ''"),
+        ),
+    ]));
+    assert_eq!(change_lines(&rs, 1), expected);
+    assert_eq!(
+        change_lines(&rs, 2),
+        vec![
+            "Changes: emails: 2 -> 2, names: 2 -> 2, companies: 2 -> 2, affiliations: 2 -> 2",
+            "Changes: added companies: 0, removed companies: 0, actors with changed affiliations: 0",
+        ]
+    );
+    // the changes follow the summary of the transaction
+    let out = rs.outs[1].stdout_str();
+    let raw: Vec<&str> = out.lines().collect();
+    let at = raw
+        .iter()
+        .position(|l| l.starts_with("Clean and import in a single transaction: "))
+        .unwrap();
+    assert!(raw[at + 1].starts_with("Changes: emails: "), "{raw:#?}");
+    assert!(raw.last().unwrap().starts_with("Time: "), "{raw:#?}");
+}
+
+/// At most 100 lines per list, the rest is counted (multi-threaded).
+#[test]
+fn changes_lists_are_capped() {
+    let users: Vec<String> = (0..103)
+        .map(|i| {
+            format!(r#"{{"login":"user{i:03}","affiliation":"Company {i:03}","source":"user"}}"#)
+        })
+        .collect();
+    let json = leak(&format!("[{}]", users.join(",\n")));
+    let case = Case::new("changes_capped")
+        .json(Json::Inline(json))
+        .threads("4")
+        .clean()
+        .steps(vec![
+            Step::Run(Vec::new()),
+            Step::Json(r#"[{"login":"zed","affiliation":"Zeta","source":"user"}]"#),
+            Step::Run(Vec::new()),
+        ]);
+    let Some(rs) = both(&case) else {
+        return;
+    };
+    assert_eq!(rs.outs[0].code(), 0);
+    assert_eq!(rs.outs[1].code(), 0);
+    let count = |i: usize, prefix: &str| {
+        change_lines(&rs, i)
+            .iter()
+            .filter(|l| l.starts_with(prefix))
+            .count()
+    };
+    // the first 100 in ascending order
+    assert_eq!(count(0, "Added actor: "), 100);
+    rs.expect_line(0, "Added actor: user000");
+    rs.expect_line(0, "Added actor: user099");
+    assert!(!rs.has_line(0, "Added actor: user100"));
+    rs.expect_line(0, "Added actors not listed: 3");
+    rs.expect_line(
+        0,
+        "Changes: emails: 0 -> 0, names: 0 -> 0, companies: 0 -> 103, affiliations: 0 -> 103",
+    );
+    rs.expect_line(
+        0,
+        "Changes: added companies: 103, removed companies: 0, actors with changed affiliations: 103",
+    );
+    assert_eq!(count(0, "Added company: "), 100);
+    rs.expect_line(0, "Added company: Company 000");
+    rs.expect_line(0, "Added company: Company 099");
+    assert!(!rs.has_line(0, "Added company: Company 100"));
+    rs.expect_line(0, "Added companies not listed: 3");
+    assert_eq!(count(0, "Removed compan"), 0);
+    assert_eq!(count(0, "Changed affiliations: "), 100);
+    rs.expect_line(0, "Changed affiliations not listed: 3");
+    // the second file has one other user: everything else is removed
+    assert_eq!(
+        change_lines(&rs, 1)[..4],
+        [
+            "Added actor: zed",
+            "Changes: emails: 0 -> 0, names: 0 -> 0, companies: 103 -> 1, affiliations: 103 -> 1",
+            "Changes: added companies: 1, removed companies: 103, actors with changed affiliations: 104",
+            "Added company: Zeta",
+        ]
+    );
+    assert_eq!(count(1, "Removed company: "), 100);
+    rs.expect_line(1, "Removed company: Company 099");
+    rs.expect_line(1, "Removed companies not listed: 3");
+    assert_eq!(count(1, "Changed affiliations: "), 100);
+    rs.expect_line(1, "Changed affiliations not listed: 4");
+    assert_eq!(count(1, "Updated actor"), 0);
+}
+
+/// Logins are printed as they are stored: a hidden one stays hidden; the
+/// affiliations show the company after the acquisitions mapping (`Deis`).
+/// An updated actor is listed with the columns that differed.
+#[test]
+fn changes_show_hidden_logins_as_stored() {
+    let v1 = r#"[{"login":"bob","email":"bob!example.com","affiliation":"ACME","source":"user","country_id":"us"},
+ {"login":"alice","name":"Alice","affiliation":"Deis","source":"user"}]"#;
+    let v2 = r#"[{"login":"bob","email":"bob!example.com","affiliation":"ACME","source":"user","country_id":"pl","name":"Robert"},
+ {"login":"alice","name":"Alice","affiliation":"Deis","source":"user","age":44}]"#;
+    let case = Case::new("changes_hidden")
+        .json(Json::Inline(v1))
+        .hide(HIDE_BOB)
+        .steps(vec![
+            Step::Run(Vec::new()),
+            Step::Json(v2),
+            Step::Run(Vec::new()),
+        ]);
+    let Some(rs) = both(&case) else {
+        return;
+    };
+    assert_eq!(rs.outs[0].code(), 0);
+    assert_eq!(rs.outs[1].code(), 0);
+    let (alice, bob) = (actor_id(&rs, "alice"), actor_id(&rs, ANON_BOB));
+    let mut expected: Vec<String> = [
+        "Added actor: alice",
+        &format!("Added actor: {ANON_BOB}"),
+        "Changes: emails: 0 -> 1, names: 0 -> 1, companies: 0 -> 3, affiliations: 0 -> 2",
+        "Changes: added companies: 3, removed companies: 0, actors with changed affiliations: 2",
+        "Added company: ACME",
+        "Added company: Deis",
+        "Added company: Microsoft Corporation",
+    ]
+    .iter()
+    .map(|l| l.to_string())
+    .collect();
+    expected.extend(by_actor_id(vec![
+        (
+            &alice,
+            format!("Changed affiliations: alice ({alice}): '' -> 'Microsoft Corporation [user]'"),
+        ),
+        (
+            &bob,
+            format!("Changed affiliations: {ANON_BOB} ({bob}): '' -> 'ACME [user]'"),
+        ),
+    ]));
+    assert_eq!(change_lines(&rs, 0), expected);
+    rs.expect_line(
+        1,
+        "Added actors: 0, updated actors: 2, empty names: 0, non-unique names: 0, non-changed: 0",
+    );
+    assert_eq!(
+        change_lines(&rs, 1),
+        vec![
+            "Updated actor: alice: age".to_string(),
+            format!("Updated actor: {ANON_BOB}: name, country_id"),
+            "Changes: emails: 1 -> 1, names: 1 -> 2, companies: 3 -> 3, affiliations: 2 -> 2"
+                .to_string(),
+            "Changes: added companies: 0, removed companies: 0, actors with changed affiliations: 0"
+                .to_string(),
+        ]
+    );
+    for i in 0..2 {
+        assert!(
+            !rs.outs[i].stdout_str().contains("bob"),
+            "{}",
+            rs.outs[i].stdout_str()
+        );
+    }
+}
+
+/// A known login got a new actor id (a GitHub account seen for the first
+/// time): the next plain import updates the actor, gives the id the rows of
+/// the login and says so.
+#[test]
+fn new_actor_id_of_a_known_login_is_reported() {
+    let case = Case::new("changes_new_id")
+        .json(Json::Inline(USERS_V1))
+        .steps(vec![
+            Step::Run(Vec::new()),
+            Step::Sql("insert into gha_actors(id, login) values (4242, 'alice')"),
+            Step::Run(Vec::new()),
+        ]);
+    let Some(rs) = both(&case) else {
+        return;
+    };
+    assert_eq!(rs.outs[1].code(), 0);
+    rs.expect_line(
+        1,
+        "Added actors: 0, updated actors: 1, empty names: 0, non-unique names: 0, non-changed: 1",
+    );
+    assert_eq!(
+        change_lines(&rs, 1),
+        vec![
+            "Updated actor: alice: name",
+            "Changes: emails: 2 -> 3, names: 2 -> 3, companies: 3 -> 3, affiliations: 3 -> 5",
+            "Changes: added companies: 0, removed companies: 0, actors with changed affiliations: 1",
+            "Changed affiliations: alice (4242): '' -> 'Acme < 2020-01-01, Beta [user]'",
+        ]
+    );
+}
+
+/// A failed query of the report does not fail the import (a company without
+/// a name cannot be read here): nothing is reported, everything is imported.
+#[test]
+fn failed_changes_report_is_not_fatal() {
+    for (name, clean, companies) in [
+        ("changes_fail_plain", false, 4),
+        ("changes_fail_clean", true, 3),
+    ] {
+        let mut case = Case::new(name).json(Json::Inline(USERS_V1)).seed(&[
+            "alter table gha_companies drop constraint gha_companies_pkey",
+            "alter table gha_companies alter column name drop not null",
+            "insert into gha_companies(name) values (null)",
+        ]);
+        if clean {
+            case = case.clean();
+        }
+        let Some(rs) = both(&case) else {
+            return;
+        };
+        assert_eq!(rs.outs[0].code(), 0, "{name}");
+        assert!(
+            rs.outs[0].stderr_str().contains("Cannot report changes: "),
+            "{name}: {}",
+            rs.outs[0].stderr_str()
+        );
+        assert_eq!(
+            change_lines(&rs, 0),
+            vec!["Added actor: alice", "Added actor: bob"],
+            "{name}"
+        );
+        assert_eq!(rs.count("gha_companies"), companies, "{name}");
+        assert_eq!(rs.count("gha_actors_affiliations"), 3, "{name}");
+        assert_eq!(rs.count("gha_actors_emails"), 2, "{name}");
+    }
+}

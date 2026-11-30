@@ -16,6 +16,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
+use std::io::Write;
 use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::thread;
@@ -24,8 +25,8 @@ use std::time::{Duration, Instant};
 use devstatscode::chrono::{DateTime, TimeZone, Utc};
 use devstatscode::pg::{
     self, exec_sql_tx, exec_sql_with_err, fatal_on_pg_err, fatal_on_pg_error, go_quote,
-    insert_ignore, n_array, n_value, n_values, query_sql_with_err, trunc_to_bytes, PgConn, PgError,
-    PgTx, SqlArg,
+    insert_ignore, n_array, n_value, n_values, query_sql_tx, query_sql_with_err, trunc_to_bytes,
+    PgConn, PgError, PgTx, Rows, SqlArg,
 };
 use devstatscode::yamlv2::de as yde;
 use devstatscode::{
@@ -661,6 +662,333 @@ fn write_atomic(con: &PgConn, ctx: &Ctx, clean_sql: &str, rows: &mut AtomicRows,
     ))
 }
 
+/// Go `maxListed`: lines printed per list of changes (every line is also a
+/// `gha_logs` row).
+const MAX_LISTED: usize = 100;
+
+/// Go `affsStateSQL`: one row per actor — the number of affiliation rows,
+/// their digest and `company < date, ..., company [sources]`, the cncf/gitdm
+/// form of them.
+const AFFS_STATE_SQL: &str = "select actor_id, count(*), \
+    md5(string_agg(company_name || chr(1) || original_company_name || chr(1) || \
+    to_char(dt_from, 'YYYY-MM-DD HH24:MI:SS') || chr(1) || to_char(dt_to, 'YYYY-MM-DD HH24:MI:SS') || chr(1) || source, \
+    chr(2) order by dt_from, dt_to, company_name, original_company_name, source)), \
+    string_agg(company_name || case when dt_to < '2100-01-01' then ' < ' || to_char(dt_to, 'YYYY-MM-DD') else '' end, \
+    ', ' order by dt_from, dt_to, company_name, original_company_name, source) || \
+    ' [' || string_agg(distinct source, ',' order by source) || ']' \
+    from gha_actors_affiliations group by actor_id";
+
+/// Go `reportTimeoutsSQL`: the queries of the report of changes give up
+/// instead of waiting.
+const REPORT_TIMEOUTS_SQL: &str =
+    "set local lock_timeout = 10000; set local statement_timeout = 60000";
+
+/// Go `affsState`: what an import can change — the number of emails, names
+/// and affiliations, the companies and the affiliations of every actor
+/// (digest, readable form).
+#[derive(Debug, Default, Clone, PartialEq)]
+struct AffsState {
+    emails: i64,
+    names: i64,
+    affs: i64,
+    companies: BTreeSet<String>,
+    actors: HashMap<i64, (String, String)>,
+}
+
+/// Go `changedActorFields`: the `gha_actors` columns that differ between the
+/// database (`csd`) and the JSON (`cs_d`).
+fn changed_actor_fields(name: bool, csd: &CsData, cs_d: &CsData) -> String {
+    let mut fields = Vec::new();
+    if name {
+        fields.push("name");
+    }
+    if csd.country_id != cs_d.country_id {
+        fields.push("country_id");
+    }
+    if csd.sex != cs_d.sex {
+        fields.push("sex");
+    }
+    let same_sex_prob = match (csd.sex_prob, cs_d.sex_prob) {
+        (None, None) => true,
+        (Some(a), Some(b)) => (a - b).abs() < 1e-10,
+        _ => false,
+    };
+    if !same_sex_prob {
+        fields.push("sex_prob");
+    }
+    if csd.tz != cs_d.tz {
+        fields.push("tz");
+    }
+    if csd.tz_offset != cs_d.tz_offset {
+        fields.push("tz_offset");
+    }
+    if csd.age != cs_d.age {
+        fields.push("age");
+    }
+    fields.join(", ")
+}
+
+/// Go `listed`: the lines `one: item` in ascending order, at most
+/// [`MAX_LISTED`] of them, then `many not listed: N` when there are more.
+fn listed(one: &str, many: &str, mut items: Vec<String>) -> Vec<String> {
+    items.sort();
+    let mut lines = Vec::new();
+    for (i, item) in items.iter().enumerate() {
+        if i >= MAX_LISTED {
+            lines.push(format!("{} not listed: {}", many, items.len() - MAX_LISTED));
+            break;
+        }
+        lines.push(format!("{one}: {item}"));
+    }
+    lines
+}
+
+/// Go `printListed`: print the lines of [`listed`].
+fn print_listed(one: &str, many: &str, items: Vec<String>) {
+    best_effort(|| {
+        for line in listed(one, many, items) {
+            printf!("{}\n", line);
+        }
+    });
+}
+
+/// The note of a failed report of changes: stderr, never fatal (not even
+/// when stderr is gone).
+fn cannot_report(err: impl fmt::Display) {
+    let _ = writeln!(std::io::stderr(), "Cannot report changes: {}", err);
+}
+
+thread_local! {
+    /// Set while this thread runs a part of the report of changes.
+    static BEST_EFFORT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Go `bestEffort`: run a part of the report of changes — whatever happens
+/// in it, the import goes on. A panic there must not reach the hook of
+/// `exit_on_panic` (it ends the process): the hook is wrapped once and stays
+/// quiet for the thread that is inside the report.
+fn best_effort<T>(part: impl FnOnce() -> T) -> Option<T> {
+    static HOOK: std::sync::Once = std::sync::Once::new();
+    HOOK.call_once(|| {
+        let hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            if !BEST_EFFORT.with(|b| b.get()) {
+                hook(info);
+            }
+        }));
+    });
+    let outer = BEST_EFFORT.with(|b| b.replace(true));
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(part));
+    BEST_EFFORT.with(|b| b.set(outer));
+    match res {
+        Ok(value) => Some(value),
+        Err(payload) => {
+            let msg = payload
+                .downcast_ref::<&str>()
+                .map(|s| s.to_string())
+                .or_else(|| payload.downcast_ref::<String>().cloned())
+                .unwrap_or_default();
+            cannot_report(msg);
+            None
+        }
+    }
+}
+
+/// Go `reportTx`: run the queries of the report of changes in a transaction
+/// of their own, with a lock timeout and a statement timeout; errors are
+/// returned, not fatal — a failed report must not fail the import.
+fn report_tx<T>(
+    con: &PgConn,
+    ctx: &Ctx,
+    queries: impl FnOnce(&mut PgTx<'_>) -> Result<T, PgError>,
+) -> Result<T, PgError> {
+    let mut tx = con.begin()?;
+    exec_sql_tx(&mut tx, ctx, REPORT_TIMEOUTS_SQL, &[])?;
+    let res = queries(&mut tx);
+    let _ = tx.rollback();
+    res
+}
+
+/// Go `queryRows`: call `row` for every row of a query of the report of
+/// changes.
+fn query_rows(
+    tx: &mut PgTx<'_>,
+    ctx: &Ctx,
+    query: &str,
+    args: &[SqlArg],
+    mut row: impl FnMut(&Rows<'_>) -> Result<(), PgError>,
+) -> Result<(), PgError> {
+    let mut rows = query_sql_tx(tx, ctx, query, args)?;
+    while rows.next() {
+        row(&rows)?;
+    }
+    let res = rows.err();
+    let _ = rows.close();
+    res
+}
+
+/// The queries of Go `readAffsState`.
+fn query_affs_state(tx: &mut PgTx<'_>, ctx: &Ctx) -> Result<AffsState, PgError> {
+    let mut state = AffsState::default();
+    query_rows(
+        tx,
+        ctx,
+        "select (select count(*) from gha_actors_emails), (select count(*) from gha_actors_names)",
+        &[],
+        |rows| rows.scan(&mut [&mut state.emails, &mut state.names]),
+    )?;
+    query_rows(tx, ctx, "select name from gha_companies", &[], |rows| {
+        let mut name = String::new();
+        rows.scan(&mut [&mut name])?;
+        state.companies.insert(name);
+        Ok(())
+    })?;
+    query_rows(tx, ctx, AFFS_STATE_SQL, &[], |rows| {
+        let (mut id, mut n) = (0i64, 0i64);
+        let (mut digest, mut text) = (String::new(), String::new());
+        rows.scan(&mut [&mut id, &mut n, &mut digest, &mut text])?;
+        state.affs += n;
+        state.actors.insert(id, (digest, text));
+        Ok(())
+    })?;
+    Ok(state)
+}
+
+/// Go `readAffsState`: `None` when it fails — the changes are not reported
+/// then and the import goes on.
+fn read_affs_state(con: &PgConn, ctx: &Ctx) -> Option<AffsState> {
+    best_effort(
+        || match report_tx(con, ctx, |tx| query_affs_state(tx, ctx)) {
+            Ok(state) => Some(state),
+            Err(err) => {
+                cannot_report(err);
+                None
+            }
+        },
+    )
+    .flatten()
+}
+
+/// Go `affsChanges`: compare two states — the companies added and removed
+/// and, in ascending order, the actors whose affiliations differ.
+fn affs_changes(before: &AffsState, after: &AffsState) -> (Vec<String>, Vec<String>, Vec<i64>) {
+    let added = after
+        .companies
+        .difference(&before.companies)
+        .cloned()
+        .collect();
+    let removed = before
+        .companies
+        .difference(&after.companies)
+        .cloned()
+        .collect();
+    let mut ids: Vec<i64> = after
+        .actors
+        .iter()
+        .filter(|(id, affs)| before.actors.get(*id).map(|b| &b.0) != Some(&affs.0))
+        .map(|(id, _)| *id)
+        .collect();
+    ids.extend(
+        before
+            .actors
+            .keys()
+            .filter(|id| !after.actors.contains_key(*id)),
+    );
+    ids.sort();
+    (added, removed, ids)
+}
+
+/// Go `changesLines`: what differs between two states of
+/// `gha_actors_emails`, `gha_actors_names`, `gha_companies` and
+/// `gha_actors_affiliations`.
+fn changes_lines(con: &PgConn, ctx: &Ctx, before: &AffsState, after: &AffsState) -> Vec<String> {
+    let (added, removed, mut ids) = affs_changes(before, after);
+    let mut lines = vec![
+        format!(
+            "Changes: emails: {} -> {}, names: {} -> {}, companies: {} -> {}, affiliations: {} -> {}",
+            before.emails,
+            after.emails,
+            before.names,
+            after.names,
+            before.companies.len(),
+            after.companies.len(),
+            before.affs,
+            after.affs
+        ),
+        format!(
+            "Changes: added companies: {}, removed companies: {}, actors with changed affiliations: {}",
+            added.len(),
+            removed.len(),
+            ids.len()
+        ),
+    ];
+    lines.extend(listed("Added company", "Added companies", added));
+    lines.extend(listed("Removed company", "Removed companies", removed));
+    let not_listed = ids.len().saturating_sub(MAX_LISTED);
+    ids.truncate(MAX_LISTED);
+    let mut logins: HashMap<i64, String> = HashMap::new();
+    if !ids.is_empty() {
+        let args: Vec<SqlArg> = ids.iter().map(|id| SqlArg::from(*id)).collect();
+        let res = report_tx(con, ctx, |tx| {
+            query_rows(
+                tx,
+                ctx,
+                &format!(
+                    "select id, min(login) from gha_actors where id in {} group by id",
+                    n_array(ids.len(), 0)
+                ),
+                &args,
+                |rows| {
+                    let (mut id, mut login) = (0i64, String::new());
+                    rows.scan(&mut [&mut id, &mut login])?;
+                    logins.insert(id, login);
+                    Ok(())
+                },
+            )
+        });
+        if let Err(err) = res {
+            cannot_report(err);
+            return lines;
+        }
+    }
+    let text = |state: &AffsState, id: &i64| -> String {
+        state
+            .actors
+            .get(id)
+            .map(|affs| affs.1.clone())
+            .unwrap_or_default()
+    };
+    for id in &ids {
+        lines.push(format!(
+            "Changed affiliations: {} ({}): '{}' -> '{}'",
+            logins.get(id).map(String::as_str).unwrap_or(""),
+            id,
+            text(before, id),
+            text(after, id)
+        ));
+    }
+    if not_listed > 0 {
+        lines.push(format!("Changed affiliations not listed: {}", not_listed));
+    }
+    lines
+}
+
+/// Go `reportChanges`: print what the import changed; `before` is the state
+/// read before the first write.
+fn report_changes(con: &PgConn, ctx: &Ctx, before: Option<AffsState>) {
+    let Some(before) = before else {
+        return;
+    };
+    let Some(after) = read_affs_state(con, ctx) else {
+        return;
+    };
+    best_effort(|| {
+        for line in changes_lines(con, ctx, &before, &after) {
+            printf!("{}\n", line);
+        }
+    });
+}
+
 /// Go `scoreCSD`: how much country/sex/tz/age information a record carries.
 fn score_csd(csd: &CsData) -> f64 {
     let mut score = 0.0;
@@ -1016,6 +1344,7 @@ fn import_affs(json_fn: &str) -> i32 {
         AtomicI64::new(0),
         AtomicI64::new(0),
     );
+    let (added_actors, updated_actors) = (Mutex::new(Vec::new()), Mutex::new(Vec::new()));
     let process_login_cs_data = |login: &str, cs_d: &CsData| {
         let mut name = String::new();
         let found_name = match login_names.get(login) {
@@ -1038,6 +1367,9 @@ fn import_affs(json_fn: &str) -> i32 {
                 // If no such actor, add with artificial ID (just like data from pre-2015)
                 add_actor(con, ctx, login, &name, cs_d, maybe_hide);
                 added.fetch_add(1, Ordering::SeqCst);
+                if let Ok(mut actors) = added_actors.lock() {
+                    actors.push(maybe_hide(login));
+                }
             }
             Some((actor, csd)) => {
                 // Compare the name in its stored form (truncated to the 120-byte
@@ -1046,6 +1378,8 @@ fn import_affs(json_fn: &str) -> i32 {
                 let db_name = maybe_hide(&trunc_to_bytes(&name, 120));
                 if (found_name && db_name != actor.name) || !csd.same_as(cs_d) {
                     let lower_login = maybe_hide(login).to_lowercase();
+                    let fields =
+                        changed_actor_fields(found_name && db_name != actor.name, &csd, cs_d);
                     if found_name {
                         // If actor found, but with different name (actually with name == "" after standard GHA import), update name
                         // Because there can be the same actor (by id) with different IDs (pre-2015 and post 2015), update His/Her name
@@ -1088,6 +1422,9 @@ fn import_affs(json_fn: &str) -> i32 {
                         );
                     }
                     updated.fetch_add(1, Ordering::SeqCst);
+                    if let Ok(mut actors) = updated_actors.lock() {
+                        actors.push(format!("{}: {}", maybe_hide(login), fields));
+                    }
                 } else {
                     not_changed.fetch_add(1, Ordering::SeqCst);
                 }
@@ -1114,6 +1451,18 @@ fn import_affs(json_fn: &str) -> i32 {
         no_name.load(Ordering::SeqCst),
         mul_names.load(Ordering::SeqCst),
         not_changed.load(Ordering::SeqCst)
+    );
+    let listed_actors = |actors: &Mutex<Vec<String>>| {
+        actors
+            .lock()
+            .map(|mut actors| std::mem::take(&mut *actors))
+            .unwrap_or_default()
+    };
+    print_listed("Added actor", "Added actors", listed_actors(&added_actors));
+    print_listed(
+        "Updated actor",
+        "Updated actors",
+        listed_actors(&updated_actors),
     );
 
     // Main caches
@@ -1200,6 +1549,13 @@ fn import_affs(json_fn: &str) -> i32 {
         copied_affs,
         other_prios
     );
+
+    // The changes are reported at the end: the state before the first write
+    // (GHA2DB_AFFS_CLEAN writes everything in its transaction, the state is read just before it)
+    let mut before = None;
+    if !ctx.affs_clean {
+        before = read_affs_state(con, ctx);
+    }
 
     // Login - Email(s) 1:N
     added.store(0, Ordering::SeqCst);
@@ -1525,6 +1881,7 @@ fn import_affs(json_fn: &str) -> i32 {
             }
         }
         let mut rows = rows.into_inner().unwrap();
+        before = read_affs_state(con, ctx);
         write_atomic(con, ctx, &clean_sql, &mut rows, &shas);
         printf!(
             "Clean and import in a single transaction: emails: {}, names: {}, companies: {}, affiliations: {}\n",
@@ -1533,6 +1890,7 @@ fn import_affs(json_fn: &str) -> i32 {
             rows.companies.len(),
             rows.affs.len()
         );
+        report_changes(con, ctx, before);
         return 0;
     }
 
@@ -1543,6 +1901,7 @@ fn import_affs(json_fn: &str) -> i32 {
             set_imported_sha(con, ctx, &current_sha2);
         }
     }
+    report_changes(con, ctx, before);
     0
 }
 
@@ -1908,6 +2267,313 @@ mod tests {
             vec![vec!["2"]]
         );
         assert_new_import(&con);
+        con.close();
+    }
+
+    fn cs(
+        country_id: Option<&str>,
+        sex: Option<&str>,
+        tz: Option<&str>,
+        sex_prob: Option<f64>,
+        tz_offset: Option<i64>,
+        age: Option<i64>,
+    ) -> CsData {
+        CsData {
+            country_id: country_id.map(str::to_string),
+            sex: sex.map(str::to_string),
+            tz: tz.map(str::to_string),
+            sex_prob,
+            tz_offset,
+            age,
+        }
+    }
+
+    /// The same vectors as Go `TestChangedActorFields`.
+    #[test]
+    fn changed_actor_fields_like_go() {
+        let none = CsData::default();
+        let full = cs(
+            Some("pl"),
+            Some("f"),
+            Some("Europe/Warsaw"),
+            Some(0.9),
+            Some(60),
+            Some(30),
+        );
+        let prob = |p: f64| cs(None, None, None, Some(p), None, None);
+        let utc = |off: i64| cs(None, None, Some("UTC"), None, Some(off), None);
+        for (index, (name, db, json, expected)) in [
+            (true, &none, &none, "name"),
+            (false, &full, &full, ""),
+            (
+                false,
+                &none,
+                &full,
+                "country_id, sex, sex_prob, tz, tz_offset, age",
+            ),
+            (
+                true,
+                &full,
+                &none,
+                "name, country_id, sex, sex_prob, tz, tz_offset, age",
+            ),
+            // NULL is not the empty string
+            (
+                false,
+                &cs(Some(""), None, None, None, None, None),
+                &none,
+                "country_id",
+            ),
+            // floats are compared with a tolerance
+            (false, &prob(0.9), &prob(0.9 + 1e-12), ""),
+            (false, &prob(0.9), &prob(0.8), "sex_prob"),
+            (true, &utc(0), &utc(60), "name, tz_offset"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(
+                changed_actor_fields(name, db, json),
+                expected,
+                "test number {}",
+                index + 1
+            );
+            // the update happens exactly when a column is named
+            assert_eq!(
+                name || !db.same_as(json),
+                !expected.is_empty(),
+                "test number {}",
+                index + 1
+            );
+        }
+    }
+
+    /// The same vectors as Go `TestListed`.
+    #[test]
+    fn listed_like_go() {
+        let items = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            listed("Added actor", "Added actors", items(&["b", "a", "B", "é"])),
+            vec![
+                "Added actor: B",
+                "Added actor: a",
+                "Added actor: b",
+                "Added actor: é"
+            ]
+        );
+        assert!(listed("Added actor", "Added actors", Vec::new()).is_empty());
+        let many: Vec<String> = (0..MAX_LISTED + 3)
+            .rev()
+            .map(|i| format!("item {i:03}"))
+            .collect();
+        let got = listed("Added company", "Added companies", many.clone());
+        assert_eq!(got.len(), MAX_LISTED + 1);
+        assert_eq!(got[0], "Added company: item 000");
+        assert_eq!(
+            got[MAX_LISTED - 1],
+            format!("Added company: item {:03}", MAX_LISTED - 1)
+        );
+        assert_eq!(got[MAX_LISTED], "Added companies not listed: 3");
+        // exactly MAX_LISTED items: all of them, nothing else
+        let got = listed("Added company", "Added companies", many[3..].to_vec());
+        assert_eq!(got.len(), MAX_LISTED);
+        assert_eq!(
+            got[MAX_LISTED - 1],
+            format!("Added company: item {:03}", MAX_LISTED - 1)
+        );
+    }
+
+    fn state(companies: &[&str], actors: &[(i64, &str, &str)]) -> AffsState {
+        AffsState {
+            companies: companies.iter().map(|c| c.to_string()).collect(),
+            actors: actors
+                .iter()
+                .map(|(id, digest, text)| (*id, (digest.to_string(), text.to_string())))
+                .collect(),
+            ..AffsState::default()
+        }
+    }
+
+    /// The same vectors as Go `TestAffsChanges`.
+    #[test]
+    fn affs_changes_like_go() {
+        let before = state(
+            &["A", "B"],
+            &[(1, "d1", "A"), (2, "d2", "B"), (-7, "d3", "A")],
+        );
+        let after = state(
+            &["B", "D", "C"],
+            &[(2, "d2", "B"), (-7, "d4", "C"), (3, "d5", "D")],
+        );
+        assert_eq!(
+            affs_changes(&before, &after),
+            (
+                vec!["C".to_string(), "D".to_string()],
+                vec!["A".to_string()],
+                vec![-7, 1, 3]
+            )
+        );
+        assert_eq!(
+            affs_changes(&before, &before),
+            (Vec::new(), Vec::new(), Vec::new())
+        );
+    }
+
+    /// The same scenario as Go `TestChangesLinesAfterWriteAtomic`.
+    #[test]
+    fn changes_lines_after_write_atomic() {
+        let Some(db) = previous_import("import_affs_unit_changes") else {
+            return;
+        };
+        db.exec(
+            "insert into gha_actors(id, login) values (1, 'zed'), (1, 'alice'), (2, 'bob'); \
+             insert into gha_actors_affiliations(actor_id, company_name, original_company_name, dt_from, dt_to, source) \
+             values (2, 'Old Co', 'Old Co', '1900-01-01', '2100-01-01', 'user')",
+        );
+        let con = db.conn();
+        let before = read_affs_state(&con, &db.ctx).expect("the state before the import");
+        assert_eq!((before.emails, before.names, before.affs), (2, 2, 2));
+        assert_eq!(before.companies, BTreeSet::from(["Old Co".to_string()]));
+        // the same rows give the same digest
+        assert_eq!(before.actors.len(), 2);
+        assert_eq!(before.actors[&1].0.len(), 32);
+        assert_eq!(before.actors[&1], before.actors[&2]);
+        assert_eq!(before.actors[&1].1, "Old Co [user]");
+        assert_eq!(
+            changes_lines(&con, &db.ctx, &before, &before),
+            vec![
+                "Changes: emails: 2 -> 2, names: 2 -> 2, companies: 1 -> 1, affiliations: 2 -> 2",
+                "Changes: added companies: 0, removed companies: 0, actors with changed affiliations: 0",
+            ]
+        );
+        let mut rows = new_import();
+        write_atomic(
+            &con,
+            &db.ctx,
+            &fixture_sql("import_affs/clean_affiliations.sql"),
+            &mut rows,
+            &["sha1".to_string(), "sha2".to_string()],
+        );
+        let after = read_affs_state(&con, &db.ctx).expect("the state after the import");
+        let mut expected = vec![
+            "Changes: emails: 2 -> 2, names: 2 -> 2, companies: 1 -> 2500, affiliations: 2 -> 2"
+                .to_string(),
+            "Changes: added companies: 2500, removed companies: 1, actors with changed affiliations: 2"
+                .to_string(),
+        ];
+        expected.extend((0..MAX_LISTED).map(|i| format!("Added company: Co {i:04}")));
+        expected.push(format!("Added companies not listed: {}", 2500 - MAX_LISTED));
+        expected.push("Removed company: Old Co".to_string());
+        // the login lookup failed: the lines before it are still there
+        db.exec("alter table gha_actors rename to gha_actors_gone");
+        assert_eq!(changes_lines(&con, &db.ctx, &before, &after), expected);
+        db.exec("alter table gha_actors_gone rename to gha_actors");
+        // an actor with several logins is listed with the smallest one
+        expected.push(
+            "Changed affiliations: alice (1): 'Old Co [user]' -> 'Co 0002 < 2020-01-01, Co 0001 [manual,user]'"
+                .to_string(),
+        );
+        expected.push("Changed affiliations: bob (2): 'Old Co [user]' -> ''".to_string());
+        assert_eq!(changes_lines(&con, &db.ctx, &before, &after), expected);
+        con.close();
+    }
+
+    /// A failed query of the report is not fatal: no state, nothing reported.
+    #[test]
+    fn read_affs_state_failure_is_not_fatal() {
+        let Some(db) = previous_import("import_affs_unit_nostate") else {
+            return;
+        };
+        let con = db.conn();
+        for sql in [
+            "alter table gha_actors_affiliations rename column source to src",
+            "alter table gha_companies rename to gha_companies_gone",
+            "alter table gha_actors_names rename to gha_actors_names_gone",
+        ] {
+            db.exec(sql);
+            assert_eq!(read_affs_state(&con, &db.ctx), None, "after {sql:?}");
+        }
+        report_changes(&con, &db.ctx, None);
+        con.close();
+    }
+
+    /// Whatever happens in a part of the report, the caller goes on: the
+    /// same cases as Go `TestBestEffort`.
+    #[test]
+    fn best_effort_like_go() {
+        let mut done = 0;
+        assert_eq!(best_effort(|| done += 1), Some(()));
+        assert_eq!(best_effort(|| -> i32 { panic!("boom") }), None);
+        assert_eq!(
+            best_effort(|| {
+                let missing: HashMap<String, i32> = HashMap::new();
+                missing["x"]
+            }),
+            None
+        );
+        assert_eq!(
+            best_effort(|| {
+                let items: Vec<String> = Vec::new();
+                items[3].len()
+            }),
+            None
+        );
+        // a part inside a part: the outer one is still guarded after the inner one
+        assert_eq!(
+            best_effort(|| {
+                assert_eq!(best_effort(|| done += 10), Some(()));
+                let items: Vec<i32> = Vec::new();
+                items[1]
+            }),
+            None
+        );
+        assert_eq!(best_effort(|| done += 1), Some(()));
+        assert_eq!(done, 12);
+    }
+
+    /// The report does not wait for a locked table: it gives up after its
+    /// lock timeout, which stays in its own transaction. The same scenario
+    /// as Go `TestReadAffsStateGivesUpOnLock`.
+    #[test]
+    fn read_affs_state_gives_up_on_lock() {
+        let Some(db) = previous_import("import_affs_unit_lock") else {
+            return;
+        };
+        let con = db.conn();
+        let blocker = db.conn();
+        let mut tx = blocker.begin().unwrap();
+        tx.exec("lock table gha_companies in access exclusive mode", &[])
+            .unwrap();
+        let started = Instant::now();
+        assert_eq!(read_affs_state(&con, &db.ctx), None);
+        let waited = started.elapsed();
+        assert!(
+            waited >= Duration::from_secs(9) && waited <= Duration::from_secs(40),
+            "expected to give up after the 10 s lock timeout, waited {waited:?}"
+        );
+        tx.rollback().unwrap();
+        blocker.close();
+        // both timeouts are set for the queries of the report
+        let mut timeouts = (String::new(), String::new());
+        report_tx(&con, &db.ctx, |tx| {
+            query_rows(
+                tx,
+                &db.ctx,
+                "select current_setting('lock_timeout'), current_setting('statement_timeout')",
+                &[],
+                |rows| rows.scan(&mut [&mut timeouts.0, &mut timeouts.1]),
+            )
+        })
+        .unwrap();
+        assert_eq!(timeouts, ("10s".to_string(), "1min".to_string()));
+        // and are gone with its transaction
+        for _ in 0..2 {
+            assert_eq!(table(&con, "show lock_timeout"), vec![vec!["0"]]);
+            assert_eq!(table(&con, "show statement_timeout"), vec![vec!["0"]]);
+        }
+        let state = read_affs_state(&con, &db.ctx).expect("the state after the lock is gone");
+        assert_eq!(state.emails, 2);
+        assert_eq!(state.companies.len(), 1);
         con.close();
     }
 }

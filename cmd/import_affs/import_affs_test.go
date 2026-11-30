@@ -7,6 +7,7 @@ import (
 	"io/ioutil"
 	"os"
 	"reflect"
+	"sort"
 	"testing"
 	"time"
 
@@ -237,4 +238,252 @@ func TestWriteAtomicRepeatsTransactionAfterDeadlock(t *testing.T) {
 		t.Errorf("expected two attempts, got %+v", got)
 	}
 	assertNewImport(t, con)
+}
+
+func strPtr(s string) *string {
+	return &s
+}
+
+func intPtr(i int) *int {
+	return &i
+}
+
+func floatPtr(f float64) *float64 {
+	return &f
+}
+
+// The same vectors as Rust changed_actor_fields_like_go
+func TestChangedActorFields(t *testing.T) {
+	full := csData{
+		CountryID: strPtr("pl"), Sex: strPtr("f"), Tz: strPtr("Europe/Warsaw"), SexProb: floatPtr(0.9), TzOffset: intPtr(60), Age: intPtr(30),
+	}
+	var testCases = []struct {
+		name     bool
+		db, json csData
+		expected string
+	}{
+		{true, csData{}, csData{}, "name"},
+		{false, full, full, ""},
+		{false, csData{}, full, "country_id, sex, sex_prob, tz, tz_offset, age"},
+		{true, full, csData{}, "name, country_id, sex, sex_prob, tz, tz_offset, age"},
+		// NULL is not the empty string
+		{false, csData{CountryID: strPtr("")}, csData{}, "country_id"},
+		// floats are compared with a tolerance
+		{false, csData{SexProb: floatPtr(0.9)}, csData{SexProb: floatPtr(0.9 + 1e-12)}, ""},
+		{false, csData{SexProb: floatPtr(0.9)}, csData{SexProb: floatPtr(0.8)}, "sex_prob"},
+		{true, csData{Tz: strPtr("UTC"), TzOffset: intPtr(0)}, csData{Tz: strPtr("UTC"), TzOffset: intPtr(60)}, "name, tz_offset"},
+	}
+	for index, test := range testCases {
+		got := changedActorFields(test.name, &test.db, &test.json)
+		if got != test.expected {
+			t.Errorf("test number %d, expected %q, got %q", index+1, test.expected, got)
+		}
+	}
+}
+
+// The same vectors as Rust listed_like_go
+func TestListed(t *testing.T) {
+	got := listed("Added actor", "Added actors", []string{"b", "a", "B", "é"})
+	expected := []string{"Added actor: B", "Added actor: a", "Added actor: b", "Added actor: é"}
+	if !reflect.DeepEqual(got, expected) {
+		t.Errorf("expected %+v, got %+v", expected, got)
+	}
+	if got := listed("Added actor", "Added actors", nil); len(got) != 0 {
+		t.Errorf("expected no lines, got %+v", got)
+	}
+	items := []string{}
+	for i := maxListed + 2; i >= 0; i-- {
+		items = append(items, fmt.Sprintf("item %03d", i))
+	}
+	got = listed("Added company", "Added companies", append([]string{}, items...))
+	if len(got) != maxListed+1 || got[0] != "Added company: item 000" || got[maxListed-1] != fmt.Sprintf("Added company: item %03d", maxListed-1) ||
+		got[maxListed] != "Added companies not listed: 3" {
+		t.Errorf("expected %d sorted lines and 3 not listed, got %+v", maxListed, got)
+	}
+	// exactly maxListed items: all of them, nothing else
+	got = listed("Added company", "Added companies", items[3:])
+	if len(got) != maxListed || got[maxListed-1] != fmt.Sprintf("Added company: item %03d", maxListed-1) {
+		t.Errorf("expected %d lines, got %+v", maxListed, got)
+	}
+}
+
+// The same vectors as Rust affs_changes_like_go
+func TestAffsChanges(t *testing.T) {
+	before := &affsState{
+		companies: stringSet{"A": {}, "B": {}},
+		actors:    map[int][2]string{1: {"d1", "A"}, 2: {"d2", "B"}, -7: {"d3", "A"}},
+	}
+	after := &affsState{
+		companies: stringSet{"B": {}, "D": {}, "C": {}},
+		actors:    map[int][2]string{2: {"d2", "B"}, -7: {"d4", "C"}, 3: {"d5", "D"}},
+	}
+	added, removed, ids := affsChanges(before, after)
+	sort.Strings(added)
+	if !reflect.DeepEqual(added, []string{"C", "D"}) || !reflect.DeepEqual(removed, []string{"A"}) || !reflect.DeepEqual(ids, []int{-7, 1, 3}) {
+		t.Errorf("expected [C D], [A], [-7 1 3], got %+v, %+v, %+v", added, removed, ids)
+	}
+	added, removed, ids = affsChanges(before, before)
+	if len(added) != 0 || len(removed) != 0 || len(ids) != 0 {
+		t.Errorf("expected no changes, got %+v, %+v, %+v", added, removed, ids)
+	}
+}
+
+// The same scenario as Rust changes_lines_after_write_atomic
+func TestChangesLinesAfterWriteAtomic(t *testing.T) {
+	ctx, con, cleanup := previousImport(t, "import_affs_gounit_changes")
+	defer cleanup()
+	lib.ExecSQLWithErr(
+		con,
+		ctx,
+		"insert into gha_actors(id, login) values (1, 'zed'), (1, 'alice'), (2, 'bob'); "+
+			"insert into gha_actors_affiliations(actor_id, company_name, original_company_name, dt_from, dt_to, source) "+
+			"values (2, 'Old Co', 'Old Co', '1900-01-01', '2100-01-01', 'user')",
+	)
+	before := readAffsState(con, ctx)
+	if before == nil {
+		t.Fatalf("expected the state before the import")
+	}
+	if before.emails != 2 || before.names != 2 || before.affs != 2 || !reflect.DeepEqual(before.companies, stringSet{"Old Co": {}}) {
+		t.Errorf("unexpected state before the import: %+v", before)
+	}
+	// the same rows give the same digest
+	if len(before.actors) != 2 || len(before.actors[1][0]) != 32 || before.actors[1] != before.actors[2] || before.actors[1][1] != "Old Co [user]" {
+		t.Errorf("unexpected actors before the import: %+v", before.actors)
+	}
+	if lines := changesLines(con, ctx, before, before); !reflect.DeepEqual(lines, []string{
+		"Changes: emails: 2 -> 2, names: 2 -> 2, companies: 1 -> 1, affiliations: 2 -> 2",
+		"Changes: added companies: 0, removed companies: 0, actors with changed affiliations: 0",
+	}) {
+		t.Errorf("expected no changes, got %+v", lines)
+	}
+	writeAtomic(con, ctx, fixtureSQL(t, "import_affs/clean_affiliations.sql"), newImport(), []string{"sha1", "sha2"})
+	after := readAffsState(con, ctx)
+	if after == nil {
+		t.Fatalf("expected the state after the import")
+	}
+	expected := []string{
+		"Changes: emails: 2 -> 2, names: 2 -> 2, companies: 1 -> 2500, affiliations: 2 -> 2",
+		"Changes: added companies: 2500, removed companies: 1, actors with changed affiliations: 2",
+	}
+	for i := 0; i < maxListed; i++ {
+		expected = append(expected, fmt.Sprintf("Added company: Co %04d", i))
+	}
+	expected = append(
+		expected,
+		fmt.Sprintf("Added companies not listed: %d", 2500-maxListed),
+		"Removed company: Old Co",
+	)
+	// the login lookup failed: the lines before it are still there
+	lib.ExecSQLWithErr(con, ctx, "alter table gha_actors rename to gha_actors_gone")
+	if lines := changesLines(con, ctx, before, after); !reflect.DeepEqual(lines, expected) {
+		t.Errorf("expected:\n%+v\ngot:\n%+v", expected, lines)
+	}
+	lib.ExecSQLWithErr(con, ctx, "alter table gha_actors_gone rename to gha_actors")
+	// an actor with several logins is listed with the smallest one
+	expected = append(
+		expected,
+		"Changed affiliations: alice (1): 'Old Co [user]' -> 'Co 0002 < 2020-01-01, Co 0001 [manual,user]'",
+		"Changed affiliations: bob (2): 'Old Co [user]' -> ''",
+	)
+	if lines := changesLines(con, ctx, before, after); !reflect.DeepEqual(lines, expected) {
+		t.Errorf("expected:\n%+v\ngot:\n%+v", expected, lines)
+	}
+}
+
+// A failed query of the report is not fatal: no state, nothing reported
+func TestReadAffsStateFailureIsNotFatal(t *testing.T) {
+	ctx, con, cleanup := previousImport(t, "import_affs_gounit_nostate")
+	defer cleanup()
+	for _, sql := range []string{
+		"alter table gha_actors_affiliations rename column source to src",
+		"alter table gha_companies rename to gha_companies_gone",
+		"alter table gha_actors_names rename to gha_actors_names_gone",
+	} {
+		lib.ExecSQLWithErr(con, ctx, sql)
+		if state := readAffsState(con, ctx); state != nil {
+			t.Errorf("after %q: expected no state, got %+v", sql, state)
+		}
+	}
+	reportChanges(con, ctx, nil)
+}
+
+// Whatever happens in a part of the report, the caller goes on: the same cases as Rust best_effort_like_go
+func TestBestEffort(t *testing.T) {
+	done := 0
+	bestEffort(func() { done++ })
+	bestEffort(func() { panic("boom") })
+	bestEffort(func() {
+		var missing map[string]int
+		missing["x"] = 1
+	})
+	bestEffort(func() {
+		items := []string{}
+		done += len(items[3])
+	})
+	// a part inside a part: the outer one is still guarded after the inner one
+	bestEffort(func() {
+		bestEffort(func() { done += 10 })
+		items := []int{}
+		done += items[1]
+	})
+	bestEffort(func() { done++ })
+	if done != 12 {
+		t.Errorf("expected 3 parts to run to their end, got %d", done)
+	}
+}
+
+func setting(t *testing.T, con *sql.DB, name string) string {
+	got := table(t, con, "show "+name)
+	return got[0][0]
+}
+
+// The report does not wait for a locked table: it gives up after its lock timeout, which stays in its
+// own transaction. The same scenario as Rust read_affs_state_gives_up_on_lock
+func TestReadAffsStateGivesUpOnLock(t *testing.T) {
+	ctx, con, cleanup := previousImport(t, "import_affs_gounit_lock")
+	defer cleanup()
+	con.SetMaxOpenConns(2)
+	blocker, err := con.Begin()
+	if err != nil {
+		t.Fatalf("begin: %v", err)
+	}
+	if _, err = blocker.Exec("lock table gha_companies in access exclusive mode"); err != nil {
+		t.Fatalf("lock: %v", err)
+	}
+	started := time.Now()
+	state := readAffsState(con, ctx)
+	waited := time.Since(started)
+	if state != nil {
+		t.Errorf("expected no state while gha_companies is locked, got %+v", state)
+	}
+	if waited < 9*time.Second || waited > 40*time.Second {
+		t.Errorf("expected to give up after the 10 s lock timeout, waited %v", waited)
+	}
+	if err = blocker.Rollback(); err != nil {
+		t.Fatalf("rollback: %v", err)
+	}
+	// both timeouts are set for the queries of the report
+	lock, statement := "", ""
+	err = reportTx(con, ctx, func(tx *sql.Tx) error {
+		return queryRows(
+			tx, ctx, "select current_setting('lock_timeout'), current_setting('statement_timeout')", nil,
+			func(rows *sql.Rows) error {
+				return rows.Scan(&lock, &statement)
+			},
+		)
+	})
+	if err != nil || lock != "10s" || statement != "1min" {
+		t.Errorf("expected lock_timeout 10s and statement_timeout 1min in the report, got %q, %q, error %v", lock, statement, err)
+	}
+	// both connections of the pool: the timeouts of the report are gone with its transaction
+	con.SetMaxOpenConns(1)
+	for i := 0; i < 2; i++ {
+		if lock, statement := setting(t, con, "lock_timeout"), setting(t, con, "statement_timeout"); lock != "0" || statement != "0" {
+			t.Errorf("expected no timeouts outside the report, got lock_timeout %q, statement_timeout %q", lock, statement)
+		}
+	}
+	state = readAffsState(con, ctx)
+	if state == nil || state.emails != 2 || len(state.companies) != 1 {
+		t.Errorf("expected the state after the lock is gone, got %+v", state)
+	}
 }

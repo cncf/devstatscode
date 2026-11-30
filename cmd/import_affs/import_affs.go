@@ -540,6 +540,265 @@ func writeAtomic(con *sql.DB, ctx *lib.Ctx, cleanSQL string, rows *atomicRows, s
 	lib.Fatalf("affiliations transaction failed after %d attempts: %v", len(ctx.Trials)+1, lastErr)
 }
 
+// maxListed - lines printed per list of changes (every line is also a gha_logs row)
+const maxListed = 100
+
+// affsStateSQL - one row per actor: the number of affiliation rows, their digest and
+// "company < date, ..., company [sources]", the cncf/gitdm form of them
+const affsStateSQL = "select actor_id, count(*), " +
+	"md5(string_agg(company_name || chr(1) || original_company_name || chr(1) || " +
+	"to_char(dt_from, 'YYYY-MM-DD HH24:MI:SS') || chr(1) || to_char(dt_to, 'YYYY-MM-DD HH24:MI:SS') || chr(1) || source, " +
+	"chr(2) order by dt_from, dt_to, company_name, original_company_name, source)), " +
+	"string_agg(company_name || case when dt_to < '2100-01-01' then ' < ' || to_char(dt_to, 'YYYY-MM-DD') else '' end, " +
+	"', ' order by dt_from, dt_to, company_name, original_company_name, source) || " +
+	"' [' || string_agg(distinct source, ',' order by source) || ']' " +
+	"from gha_actors_affiliations group by actor_id"
+
+// reportTimeoutsSQL - the queries of the report of changes give up instead of waiting
+const reportTimeoutsSQL = "set local lock_timeout = 10000; set local statement_timeout = 60000"
+
+// affsState - what an import can change: the number of emails, names and affiliations, the companies
+// and the affiliations of every actor (digest, readable form)
+type affsState struct {
+	emails    int
+	names     int
+	affs      int
+	companies stringSet
+	actors    map[int][2]string
+}
+
+// changedActorFields names the gha_actors columns that differ between the database (csd) and the JSON (csD)
+func changedActorFields(name bool, csd, csD *csData) string {
+	fields := []string{}
+	if name {
+		fields = append(fields, "name")
+	}
+	if !lib.CompareStringPtr(csd.CountryID, csD.CountryID) {
+		fields = append(fields, "country_id")
+	}
+	if !lib.CompareStringPtr(csd.Sex, csD.Sex) {
+		fields = append(fields, "sex")
+	}
+	if !lib.CompareFloat64Ptr(csd.SexProb, csD.SexProb) {
+		fields = append(fields, "sex_prob")
+	}
+	if !lib.CompareStringPtr(csd.Tz, csD.Tz) {
+		fields = append(fields, "tz")
+	}
+	if !lib.CompareIntPtr(csd.TzOffset, csD.TzOffset) {
+		fields = append(fields, "tz_offset")
+	}
+	if !lib.CompareIntPtr(csd.Age, csD.Age) {
+		fields = append(fields, "age")
+	}
+	return strings.Join(fields, ", ")
+}
+
+// listed returns the lines "one: item" in ascending order, at most maxListed of them,
+// then "many not listed: N" when there are more
+func listed(one, many string, items []string) []string {
+	sort.Strings(items)
+	lines := []string{}
+	for i, item := range items {
+		if i >= maxListed {
+			lines = append(lines, fmt.Sprintf("%s not listed: %d", many, len(items)-maxListed))
+			break
+		}
+		lines = append(lines, one+": "+item)
+	}
+	return lines
+}
+
+// printListed prints the lines of listed
+func printListed(one, many string, items []string) {
+	bestEffort(func() {
+		for _, line := range listed(one, many, items) {
+			lib.Printf("%s\n", line)
+		}
+	})
+}
+
+// bestEffort runs a part of the report of changes: whatever happens in it, the import goes on
+func bestEffort(part func()) {
+	defer func() {
+		if r := recover(); r != nil {
+			fmt.Fprintf(os.Stderr, "Cannot report changes: %v\n", r)
+		}
+	}()
+	part()
+}
+
+// reportTx runs the queries of the report of changes in a transaction of their own, with a lock timeout
+// and a statement timeout; errors are returned, not fatal: a failed report must not fail the import
+func reportTx(con *sql.DB, ctx *lib.Ctx, queries func(*sql.Tx) error) error {
+	tx, err := con.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err = lib.ExecSQLTx(tx, ctx, reportTimeoutsSQL); err != nil {
+		return err
+	}
+	return queries(tx)
+}
+
+// queryRows calls row for every row of a query of the report of changes
+func queryRows(tx *sql.Tx, ctx *lib.Ctx, query string, args []interface{}, row func(*sql.Rows) error) error {
+	rows, err := lib.QuerySQLTx(tx, ctx, query, args...)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		if err := row(rows); err != nil {
+			return err
+		}
+	}
+	return rows.Err()
+}
+
+// readAffsState returns nil when it fails: the changes are not reported then and the import goes on
+func readAffsState(con *sql.DB, ctx *lib.Ctx) (state *affsState) {
+	bestEffort(func() {
+		read := &affsState{companies: stringSet{}, actors: map[int][2]string{}}
+		err := reportTx(con, ctx, func(tx *sql.Tx) error {
+			err := queryRows(
+				tx, ctx, "select (select count(*) from gha_actors_emails), (select count(*) from gha_actors_names)", nil,
+				func(rows *sql.Rows) error {
+					return rows.Scan(&read.emails, &read.names)
+				},
+			)
+			if err != nil {
+				return err
+			}
+			err = queryRows(tx, ctx, "select name from gha_companies", nil, func(rows *sql.Rows) error {
+				name := ""
+				err := rows.Scan(&name)
+				read.companies[name] = struct{}{}
+				return err
+			})
+			if err != nil {
+				return err
+			}
+			return queryRows(tx, ctx, affsStateSQL, nil, func(rows *sql.Rows) error {
+				var (
+					id, n int
+					affs  [2]string
+				)
+				err := rows.Scan(&id, &n, &affs[0], &affs[1])
+				read.affs += n
+				read.actors[id] = affs
+				return err
+			})
+		})
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Cannot report changes: %v\n", err)
+			return
+		}
+		state = read
+	})
+	return
+}
+
+// affsChanges compares two states: the companies added and removed and, in ascending order,
+// the actors whose affiliations differ
+func affsChanges(before, after *affsState) (added, removed []string, ids []int) {
+	added, removed, ids = []string{}, []string{}, []int{}
+	for company := range after.companies {
+		if _, ok := before.companies[company]; !ok {
+			added = append(added, company)
+		}
+	}
+	for company := range before.companies {
+		if _, ok := after.companies[company]; !ok {
+			removed = append(removed, company)
+		}
+	}
+	for id, affs := range after.actors {
+		if before.actors[id][0] != affs[0] {
+			ids = append(ids, id)
+		}
+	}
+	for id := range before.actors {
+		if _, ok := after.actors[id]; !ok {
+			ids = append(ids, id)
+		}
+	}
+	sort.Ints(ids)
+	return
+}
+
+// changesLines returns what differs between two states of gha_actors_emails, gha_actors_names,
+// gha_companies and gha_actors_affiliations
+func changesLines(con *sql.DB, ctx *lib.Ctx, before, after *affsState) []string {
+	added, removed, ids := affsChanges(before, after)
+	lines := []string{
+		fmt.Sprintf(
+			"Changes: emails: %d -> %d, names: %d -> %d, companies: %d -> %d, affiliations: %d -> %d",
+			before.emails, after.emails, before.names, after.names, len(before.companies), len(after.companies), before.affs, after.affs,
+		),
+		fmt.Sprintf(
+			"Changes: added companies: %d, removed companies: %d, actors with changed affiliations: %d",
+			len(added), len(removed), len(ids),
+		),
+	}
+	lines = append(lines, listed("Added company", "Added companies", added)...)
+	lines = append(lines, listed("Removed company", "Removed companies", removed)...)
+	notListed := 0
+	if len(ids) > maxListed {
+		notListed = len(ids) - maxListed
+		ids = ids[:maxListed]
+	}
+	logins := make(map[int]string)
+	if len(ids) > 0 {
+		args := make([]interface{}, len(ids))
+		for i, id := range ids {
+			args[i] = id
+		}
+		err := reportTx(con, ctx, func(tx *sql.Tx) error {
+			return queryRows(
+				tx, ctx, "select id, min(login) from gha_actors where id in "+lib.NArray(len(ids), 0)+" group by id", args,
+				func(rows *sql.Rows) error {
+					id, login := 0, ""
+					err := rows.Scan(&id, &login)
+					logins[id] = login
+					return err
+				},
+			)
+		})
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Cannot report changes: %v\n", err)
+			return lines
+		}
+	}
+	for _, id := range ids {
+		lines = append(
+			lines,
+			fmt.Sprintf("Changed affiliations: %s (%d): '%s' -> '%s'", logins[id], id, before.actors[id][1], after.actors[id][1]),
+		)
+	}
+	if notListed > 0 {
+		lines = append(lines, fmt.Sprintf("Changed affiliations not listed: %d", notListed))
+	}
+	return lines
+}
+
+// reportChanges prints what the import changed; before is the state read before the first write
+func reportChanges(con *sql.DB, ctx *lib.Ctx, before *affsState) {
+	if before == nil {
+		return
+	}
+	after := readAffsState(con, ctx)
+	if after == nil {
+		return
+	}
+	bestEffort(func() {
+		for _, line := range changesLines(con, ctx, before, after) {
+			lib.Printf("%s\n", line)
+		}
+	})
+}
+
 func scoreCSD(csd *csData) (score float64) {
 	if csd.CountryID != nil && *csd.CountryID != "" {
 		score += 2.0
@@ -818,6 +1077,7 @@ func importAffs(jsonFN string) int {
 	}
 	// Login - Names should be 1:1 (also handle records without name set)
 	added, updated, noName, mulNames, notChanged := 0, 0, 0, 0, 0
+	var addedActors, updatedActors []string
 	processLoginCSData := func(ch chan struct{}, login string, csD csData) {
 		if ch != nil {
 			defer func() {
@@ -846,8 +1106,10 @@ func importAffs(jsonFN string) int {
 		if !ok {
 			// If no such actor, add with artificial ID (just like data from pre-2015)
 			addActor(con, &ctx, login, name, csD.CountryID, csD.Sex, csD.Tz, csD.SexProb, csD.TzOffset, csD.Age, maybeHide)
+			addedActor := maybeHide(login)
 			lock()
 			added++
+			addedActors = append(addedActors, addedActor)
 			unlock()
 		} else {
 			// Compare the name in its stored form (truncated to the 120-byte column, hidden if configured),
@@ -903,8 +1165,10 @@ func importAffs(jsonFN string) int {
 						}...,
 					)
 				}
+				updatedActor := maybeHide(login) + ": " + changedActorFields(foundName && dbName != actor.Name, &csd, &csD)
 				lock()
 				updated++
+				updatedActors = append(updatedActors, updatedActor)
 				unlock()
 			} else {
 				lock()
@@ -939,6 +1203,8 @@ func importAffs(jsonFN string) int {
 		}
 	}
 	lib.Printf("Added actors: %d, updated actors: %d, empty names: %d, non-unique names: %d, non-changed: %d\n", added, updated, noName, mulNames, notChanged)
+	printListed("Added actor", "Added actors", addedActors)
+	printListed("Updated actor", "Updated actors", updatedActors)
 
 	// Main caches
 	cacheActIDs := make(mapIntArray)
@@ -1047,6 +1313,13 @@ func importAffs(jsonFN string) int {
 		}
 	}
 	lib.Printf("%d new logins added by correlations, copied affiliations: %d (%d different priority)\n", newLogins, copiedAffs, otherPrios)
+
+	// The changes are reported at the end: the state before the first write
+	// (GHA2DB_AFFS_CLEAN writes everything in its transaction, the state is read just before it)
+	var before *affsState
+	if !ctx.AffsClean {
+		before = readAffsState(con, &ctx)
+	}
 
 	// Login - Email(s) 1:N
 	added, allEmails := 0, 0
@@ -1470,11 +1743,13 @@ func importAffs(jsonFN string) int {
 				shas = append(shas, currentSHA2)
 			}
 		}
+		before = readAffsState(con, &ctx)
 		writeAtomic(con, &ctx, cleanSQL, &rows, shas)
 		lib.Printf(
 			"Clean and import in a single transaction: emails: %d, names: %d, companies: %d, affiliations: %d\n",
 			len(rows.emails), len(rows.names), len(rows.companies), len(rows.affs),
 		)
+		reportChanges(con, &ctx, before)
 		return 0
 	}
 
@@ -1485,6 +1760,7 @@ func importAffs(jsonFN string) int {
 			setImportedSHA(con, &ctx, currentSHA2)
 		}
 	}
+	reportChanges(con, &ctx, before)
 	return 0
 }
 
