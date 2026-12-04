@@ -700,6 +700,10 @@ mod run_tests {
         for s in spawners {
             s.join().unwrap();
         }
-        assert!(wrong.is_empty(), "{} of 1000 writes: {wrong:?}", wrong.len());
+        assert!(
+            wrong.is_empty(),
+            "{} of 1000 writes: {wrong:?}",
+            wrong.len()
+        );
     }
 }
