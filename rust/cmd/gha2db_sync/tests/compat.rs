@@ -1079,6 +1079,45 @@ fn ghapi2db_failure_is_reported_and_ignored() {
 }
 
 #[test]
+fn ghapi2db_lost_api_calls_status_does_not_stop_the_sync() {
+    // ghapi2db ends with status 3 when GitHub API calls still failed after all its retries: the
+    // sync reports it and goes on with every later step, as it did when ghapi2db ended with
+    // status 0 in the middle of its work
+    let side = both(
+        &Case::new("ghapilost")
+            .script(
+                "ghapi2db",
+                "echo 'ghapi2db: 1 GitHub API call(s) failed after all retries, the data may be incomplete: org/repo issue events'; exit 3",
+            )
+            .metrics_only(),
+    )
+    .unwrap();
+    assert_eq!(side.out.code(), 0);
+    let out = stdout_lines(&side);
+    assert!(
+        out.contains(&"Error executing ghapi2db: exit status 3".to_string()),
+        "{out:?}"
+    );
+    assert!(side
+        .out
+        .stderr_str()
+        .contains("Error executing ghapi2db: exit status 3"));
+    assert_eq!(
+        names(&side),
+        [
+            "gha2db",
+            "get_repos",
+            "ghapi2db",
+            "reconcile_dbs",
+            "structure",
+            "calc_metric",
+            "calc_metric",
+            "vars"
+        ]
+    );
+}
+
+#[test]
 fn reconcile_dbs_failure_is_reported_and_ignored() {
     let side = both(
         &Case::new("reconcilefail")

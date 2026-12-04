@@ -29,13 +29,13 @@ the difference.
 | `sqlitedb`   | `cmd/sqlitedb`    | `cmd/sqlitedb`    | 5 / 36 (SQLite)        |
 | `merge_dbs`  | `cmd/merge_dbs`   | `cmd/merge_dbs`   | 4 / 49 (PostgreSQL)    |
 | `reconcile_dbs` | `cmd/reconcile_dbs` | `cmd/reconcile_dbs` | 14 (+6 lib) / 42 (PostgreSQL) |
-| `gha2db_sync` | `cmd/gha2db_sync` | `cmd/gha2db_sync` | 10 / 97 (PostgreSQL)  |
+| `gha2db_sync` | `cmd/gha2db_sync` | `cmd/gha2db_sync` | 10 / 98 (PostgreSQL)  |
 | `import_affs` | `cmd/import_affs` | `cmd/import_affs` | 18 / 63 (PostgreSQL)  |
 | `calc_metric` | `cmd/calc_metric` | `cmd/calc_metric` | 6 / 98 (PostgreSQL)   |
 | `annotations` | `cmd/annotations` | `cmd/annotations` | 5 / 73 (PostgreSQL + git) |
 | `get_repos`  | `cmd/get_repos`   | `cmd/get_repos`   | 4 / 155 (PostgreSQL + git) |
 | `sync_issues` | `cmd/sync_issues` | `cmd/sync_issues` | 10 / 53 (PostgreSQL + fake GitHub API) |
-| `ghapi2db`   | `cmd/ghapi2db`    | `cmd/ghapi2db`    | 132 (PostgreSQL + fake GitHub REST/GraphQL API) |
+| `ghapi2db`   | `cmd/ghapi2db`    | `cmd/ghapi2db`    | 10 / 163 (PostgreSQL + fake GitHub REST/GraphQL API) |
 | `gha2db`     | `cmd/gha2db`      | `cmd/gha2db`      | 5 (+9 lib) / 60 (PostgreSQL + fake GH Archive) |
 | `api`        | `cmd/api`         | `cmd/api`         | 10 / 17 scenarios ≈ 330 requests (HTTP servers + PostgreSQL) |
 
@@ -1654,7 +1654,46 @@ one collation-dependent case is ignored on non-glibc PostgreSQL servers.
     `sync_issues` run with the cache disabled (so the asserted `/rate_limit`
     request counts stay deterministic) plus five `rate_limits_cache_*`
     scenarios with it enabled.
-  * Go⇄Rust tests: `cmd/ghapi2db/tests/compat.rs` — 148 scenarios, each side on
+  * GitHub API failures (2026-12-04, in Go and Rust). Before, an error
+    `HandlePossibleError` has no rule for (HTTP 500/503/504, `401 Bad
+    credentials`, a call without any answer) ended `ghapi2db` at once with exit
+    status 0 (`... non fatal, exiting 0 status`): every repository and pass
+    after it was lost without a trace (21 times in 20 projects in one week of
+    production logs; the provisioning of 2026-12-04 lost the whole issue
+    events history of a project that way). Now:
+    * The three old loops (commits listing, issue events listing, pull
+      request get) use `ClassifyPossibleError` / `classify_possible_error`,
+      which never ends the process: an HTTP 5xx answer → `Server Error (<api>)
+      for <cfg>: <err>`, no answer → `Network error (...)`, any other error
+      without a rule → `API error (...)`. Such a call is tried again, up to
+      `GHA2DB_MAX_GHAPI_RETRY` tries (default 6) with pauses of 2, 4, 8, ...
+      seconds, at most `GHA2DB_MAX_GHAPI_WAIT` (default 10: 34 s in total), and
+      `Recovered (<api>) for <cfg> after N retries` is printed when it then
+      works. "301" in the error text means a moved repository only when the
+      HTTP status is 301 (the text names the URL: a 503 for `pulls/30108` was
+      reported as `Moved Permanently`).
+    * `apiPage` / `api_page` (every restore pass, the events feed, the
+      issues/PRs sweep) does the same for HTTP 5xx, 401 and calls without an
+      answer: `<info>: status N, retry i/n`, `<info>: error: <err>, retry i/n`,
+      `<info>: recovered after N retries` (they were `status N, skipping` and
+      `error: ..., skipping`: the rest of that repository's pass was skipped).
+    * A call that still fails is given up and the run goes on with everything
+      else. A pull request that cannot be read no longer ends its repository
+      (`Error: getting the PR failed N times, its events are kept: <cfg>`).
+      The last line of the run names what was lost: `ghapi2db: N GitHub API
+      call(s) failed after all retries, the data may be incomplete: <the first
+      10 in alphabetical order> and M more`, and the exit status is 3.
+      `gha2db_sync` runs `ghapi2db` as non-fatal: the sync goes on and logs
+      `Error executing ghapi2db: exit status 3`.
+    * After 10 calls were given up in one run a failing call is not tried
+      again (`ghapi2db: 10 GitHub API calls failed after all retries, from now
+      on a failing call is not tried again`, then `<info>: status N, not tried
+      again`), so a run during a GitHub outage does not wait through the
+      pauses for every call it makes.
+    * Not changed: rate limit and abuse handling, a plain 403, other 4xx in
+      `apiPage` (`status N, skipping`), licenses and languages, GraphQL (stars,
+      heartbeat), and `sync_issues` (it still uses `HandlePossibleError`).
+  * Go⇄Rust tests: `cmd/ghapi2db/tests/compat.rs` — 163 scenarios, each side on
     a scratch database (`full_structure.sql` + seeded events/repos/actors)
     against its own scripted fake GitHub REST + GraphQL server: skip-all;
     licenses (found / not found / already set / force / debug `Stringify`
@@ -1665,7 +1704,11 @@ one collation-dependent case is ignored on non-glibc PostgreSQL servers.
     unknown type, missing fields, duplicate id, paging stop at old events, two
     pages, empty page, date ranges, single issue / milestone / repo filters,
     skip issues or PRs, 404 repo, abuse then ok, server errors exhausting
-    retries / fatal, unknown error exit 0, low points wait then abort, PR fetch
+    retries / fatal, GitHub API failures (503 then the page in the events,
+    commits and restore passes, a pull request given up while the other events
+    are kept, one repository failing while the others are synced, no answer and
+    unknown errors, 401, the number 301 in a URL, a failed pass followed by all
+    the others, the limit of ten lost calls), low points wait then abort, PR fetch
     errors, GitHub debug output, MT with many repos); rate limits cache (one
     poll per token with the hinted token serving every call, token switching
     driven by the decremented cached points incl. the tie → shorter reset rule,
