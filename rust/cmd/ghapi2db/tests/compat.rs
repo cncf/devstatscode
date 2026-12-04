@@ -12260,6 +12260,79 @@ fn events_pr_failure_keeps_the_other_events() {
 }
 
 #[test]
+fn events_an_unreadable_pr_is_asked_for_once() {
+    // A pull request usually has many events. When it cannot be read it is asked for once in a
+    // run, not once for each of its events (found with real data: the events of one pull
+    // request used up the limit of ten lost calls, 34 seconds each).
+    let pr = IssueSpec::new(7002, 2).pr();
+    let sides = check(
+        Case::new("ev_pr_once", Pass::Events)
+            .env("GHA2DB_MAX_GHAPI_WAIT", "0")
+            .setup(move |gh| {
+                gh.get_ok(
+                    &events_path(REPO),
+                    &json!([
+                        issue_event(
+                            5002,
+                            Some("closed"),
+                            (11, "alice"),
+                            "2020-05-01T10:00:00Z",
+                            Some(&pr)
+                        ),
+                        issue_event(
+                            5003,
+                            Some("labeled"),
+                            (11, "alice"),
+                            "2020-05-01T09:00:00Z",
+                            Some(&pr)
+                        ),
+                        issue_event(
+                            5004,
+                            Some("reopened"),
+                            (11, "alice"),
+                            "2020-05-01T08:00:00Z",
+                            Some(&pr)
+                        ),
+                    ]),
+                );
+                gh.get(
+                    &pr_path(REPO, 2),
+                    vec![Scripted::error(503, "Service Unavailable")],
+                );
+            }),
+    );
+    both(&sides, |s| {
+        assert_eq!(
+            s.count_prefix(
+                0,
+                "Server Error (PullRequests.Get) for {Repo: org/repo, Number: 2, IssueID: 7002, "
+            ),
+            2
+        );
+        assert_eq!(
+            s.count_prefix(
+                0,
+                "Error: getting the PR failed 2 times, its events are kept: "
+            ),
+            1
+        );
+        // the events once, the pull request twice (not twice for each of its three events)
+        s.expect_line(0, "GH Repo Events/PRs API calls: 3");
+        assert_eq!(
+            s.requests()
+                .iter()
+                .filter(|r| r.starts_with("GET /repos/org/repo/pulls/2 "))
+                .count(),
+            2
+        );
+        assert!(s.count("select count(*) from gha_issues") >= 1);
+        assert_eq!(s.count("select count(*) from gha_pull_requests"), 0);
+        s.expect_line(0, &lost_calls(1, "org/repo pull request 2"));
+        assert_eq!(s.code(0), Some(3));
+    });
+}
+
+#[test]
 fn events_one_repository_fails_the_others_are_synced() {
     let issue = IssueSpec::new(7003, 3);
     let sides = check(

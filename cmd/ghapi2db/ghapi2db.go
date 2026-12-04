@@ -958,6 +958,8 @@ func syncEvents(ctx *lib.Ctx) {
 	eidRepos := make(map[int64][]string)
 	var eidsMutex = &sync.Mutex{}
 	prs := make(map[int64]github.PullRequest)
+	// The pull requests that could not be read in this run: not asked for again for their next events
+	prsLost := make(map[int64]struct{})
 	var prsMutex = &sync.Mutex{}
 	apiCalls := 0
 	var apiCallsMutex = &sync.Mutex{}
@@ -1235,8 +1237,9 @@ func syncEvents(ctx *lib.Ctx) {
 					if isPR {
 						prsMutex.Lock()
 						_, foundPR := prs[cfg.IssueID]
+						_, lostPR := prsLost[cfg.IssueID]
 						prsMutex.Unlock()
-						if !foundPR {
+						if !foundPR && !lostPR {
 							prNum := *issue.Number
 							got = false
 							// tries that ended with a server, transport or unknown error
@@ -1337,6 +1340,9 @@ func syncEvents(ctx *lib.Ctx) {
 										apiFailed(fmt.Sprintf("%s pull request %d", orgRepo, prNum))
 									}
 									pr = nil
+									prsMutex.Lock()
+									prsLost[cfg.IssueID] = struct{}{}
+									prsMutex.Unlock()
 								}
 							}
 							if pr != nil {

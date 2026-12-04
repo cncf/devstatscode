@@ -2542,7 +2542,11 @@ mod tests {
     /// `TestClassifyPossibleError`).
     #[test]
     fn classify_possible_error_classes() {
-        std::env::set_var("GHA2DB_SKIPLOG", "1");
+        // the messages are printed: no database logging, and no other test of this process may
+        // see the variable (the context tests read the whole environment)
+        let _g = crate::context::test_support::env_lock();
+        let skip_log = std::env::var("GHA2DB_SKIPLOG").ok();
+        crate::context::test_support::set_or_unset("GHA2DB_SKIPLOG", Some("1"));
         let url = "https://api.github.com/repos/org/repo/pulls/195";
         let answer = |status: u16, message: &str| github::Error::Api {
             method: "GET".to_string(),
@@ -2707,13 +2711,15 @@ mod tests {
                 API_ERROR,
             ),
         ];
-        for (index, (name, err, expected)) in cases.iter().enumerate() {
-            assert_eq!(
-                classify_possible_error(err.as_ref(), "org/repo", "PullRequests.Get"),
-                *expected,
-                "test number {} ({name})",
-                index + 1
-            );
+        let got: Vec<String> = cases
+            .iter()
+            .map(|(_, err, _)| {
+                classify_possible_error(err.as_ref(), "org/repo", "PullRequests.Get")
+            })
+            .collect();
+        crate::context::test_support::set_or_unset("GHA2DB_SKIPLOG", skip_log.as_deref());
+        for (index, ((name, _, expected), got)) in cases.iter().zip(got).enumerate() {
+            assert_eq!(got, *expected, "test number {} ({name})", index + 1);
         }
     }
 

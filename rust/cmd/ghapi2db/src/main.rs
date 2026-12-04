@@ -1277,6 +1277,9 @@ type EidsMap = std::collections::BTreeMap<i64, ([i64; 2], Vec<String>)>;
 struct EventsShared {
     issues: Mutex<IssuesMap>,
     prs: Mutex<PrsMap>,
+    /// Go `prsLost`: the pull requests that could not be read in this run (by issue id): not
+    /// asked for again for their next events.
+    prs_lost: Mutex<std::collections::BTreeSet<i64>>,
     eids: Mutex<EidsMap>,
 }
 
@@ -1541,7 +1544,12 @@ fn fetch_events(sh: &Shared<'_>, es: &EventsShared, filter: &EventsFilter, org_r
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
                     .contains_key(&iid);
-                if !found_pr {
+                let lost_pr = es
+                    .prs_lost
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .contains(&iid);
+                if !found_pr && !lost_pr {
                     let pr_num = cfg_number;
                     let mut pr: Option<PullRequest> = None;
                     got = false;
@@ -1620,6 +1628,10 @@ fn fetch_events(sh: &Shared<'_>, es: &EventsShared, filter: &EventsFilter, org_r
                             restore::api_failed(&format!("{org_repo} pull request {pr_num}"));
                         }
                         pr = None;
+                        es.prs_lost
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .insert(iid);
                     }
                     if let Some(pr) = pr {
                         es.prs
@@ -1704,6 +1716,7 @@ fn sync_events(ctx: &mut Ctx) {
     let es = EventsShared {
         issues: Mutex::new(IssuesMap::new()),
         prs: Mutex::new(PrsMap::new()),
+        prs_lost: Mutex::new(std::collections::BTreeSet::new()),
         eids: Mutex::new(std::collections::BTreeMap::new()),
     };
     {
