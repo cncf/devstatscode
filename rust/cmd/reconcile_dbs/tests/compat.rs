@@ -199,6 +199,8 @@ struct Db {
     texts_for: Vec<i64>,
     /// Events with a `gha_events_commits_files` row (synthetic restores).
     ecf_for: Vec<i64>,
+    /// Extra SQL statements run after the world's rows.
+    extra: Vec<String>,
 }
 
 impl Db {
@@ -211,7 +213,12 @@ impl Db {
             events: events.to_vec(),
             texts_for: Vec::new(),
             ecf_for: Vec::new(),
+            extra: Vec::new(),
         }
+    }
+    fn sql(mut self, statement: &str) -> Self {
+        self.extra.push(statement.to_string());
+        self
     }
     fn texts(mut self, ids: &[i64]) -> Self {
         self.texts_for = ids.to_vec();
@@ -439,6 +446,10 @@ fn seed_sql(today: NaiveDate, db: &Db) -> String {
                 name = repo_name(e.repo),
             );
         }
+    }
+    for statement in &db.extra {
+        sql += statement;
+        sql += ";\n";
     }
     sql
 }
@@ -2505,4 +2516,444 @@ fn explicit_sources_win_over_the_yaml() {
     assert_eq!(rs.code(), Some(0));
     assert!(rs.has_line_starting("reconcile_dbs: <dbs>_tgt: mode explicit (GHA2DB_RECONCILE_DBS)"));
     assert!(rs.has_line("reconcile_dbs: <dbs>_tgt: filter: none (no ./missing.yaml)"));
+}
+
+// ---------------------------------------------------------------------------
+// Native events whose activity the target already holds as a restored event
+// ---------------------------------------------------------------------------
+
+/// Head commits of the twin world's pushes: restored in the target / unknown to it.
+const SHA_R: &str = "1111111111111111111111111111111111111111";
+const SHA_Q: &str = "2222222222222222222222222222222222222222";
+
+/// Time of the twin world: 5 days ago (UTC) at 10:00:00 plus `secs` seconds.
+fn tw_ts(secs: i64) -> String {
+    format!(
+        "(((now() at time zone 'utc')::date - 5) + time '10:00:00' + interval '{secs} seconds')"
+    )
+}
+
+/// A twin world event of `org1/repo1` by alice: its `gha_events` and
+/// `gha_payloads` rows (`key`: the payload column holding the object id).
+fn tw_event(
+    id: i64,
+    typ: &str,
+    secs: i64,
+    action: Option<&str>,
+    key: Option<(&str, i64)>,
+    head: Option<&str>,
+) -> String {
+    let at = tw_ts(secs);
+    let col = |name: &str| match key {
+        Some((k, v)) if k == name => v.to_string(),
+        _ => "null".to_string(),
+    };
+    let quoted = |v: Option<&str>| v.map_or("null".to_string(), |v| format!("'{v}'"));
+    format!(
+        "insert into gha_events(id, type, actor_id, repo_id, created_at, org_id, dup_actor_login, dup_repo_name) \
+         values ({id}, '{typ}', 21, 101, {at}, 11, 'alice', 'org1/repo1');\n\
+         insert into gha_payloads(event_id, push_id, size, ref, head, befor, action, issue_id, pull_request_id, comment_id, number, forkee_id, release_id, member_id, commit, dup_actor_login, dup_repo_id, dup_repo_name, dup_type, dup_created_at) \
+         values ({id}, null, null, null, {head}, null, {action}, {issue}, {pr}, {comment}, null, {forkee}, {release}, null, null, 'alice', 101, 'org1/repo1', '{typ}', {at})",
+        head = quoted(head),
+        action = quoted(action),
+        issue = col("issue_id"),
+        pr = col("pull_request_id"),
+        comment = col("comment_id"),
+        forkee = col("forkee_id"),
+        release = col("release_id"),
+    )
+}
+
+/// The `gha_reviews` row of a twin world review event.
+fn tw_review(review: i64, event: i64) -> String {
+    let at = tw_ts(0);
+    format!(
+        "insert into gha_reviews(id, user_id, commit_id, submitted_at, author_association, state, body, event_id, dup_actor_id, dup_actor_login, dup_repo_id, dup_repo_name, dup_type, dup_created_at, dup_user_login) \
+         values ({review}, 21, '{SHA_A}', {at}, 'MEMBER', 'APPROVED', 'Review {review}', {event}, 21, 'alice', 101, 'org1/repo1', 'PullRequestReviewEvent', {at}, 'alice')"
+    )
+}
+
+/// A restored (artificial) event of the target: only its `gha_events` row matters.
+fn tw_restored(id: i64, typ: &str, secs: i64) -> String {
+    format!(
+        "insert into gha_events(id, type, actor_id, repo_id, created_at, org_id, dup_actor_login, dup_repo_name) \
+         values ({id}, '{typ}', 22, 101, {}, 11, 'bob', 'org1/repo1')",
+        tw_ts(secs)
+    )
+}
+
+/// The twin world: the source has native events of every kind a restore pass
+/// covers, the target already holds the restored event of most of them.
+/// Returns (target, source, ids not to copy, ids to copy).
+fn twin_world() -> (Db, Db, Vec<i64>, Vec<i64>) {
+    const A: i64 = ARTIFICIAL_BASE;
+    let mut target = Db::new(&[101, 102, 104], &[11], &[], &[21, 22], &[E1, T1]).texts(&[T1.id]);
+    for (id, typ, secs) in [
+        (A + 4_000_000_000_000 + 9101, "IssueCommentEvent", -3600),
+        (
+            A + 8_000_000_000_000 + 9102,
+            "PullRequestReviewCommentEvent",
+            0,
+        ),
+        (A + 12_000_000_000_000 + 9103, "CommitCommentEvent", 0),
+        (A + 16_000_000_000_000 + 9104, "PullRequestReviewEvent", -40),
+        (A + 20_000_000_000_000 + 9105, "ForkEvent", 0),
+        (A + 24_000_000_000_000 + 9106, "ReleaseEvent", 0),
+        // issue 9107 opened; issue 9108 closed 8 s before the native event; issue 9109 closed an hour before it
+        (A + 28_000_000_000_000 + 2 * 9107, "IssuesEvent", -1200),
+        (A + 28_000_000_000_000 + 2 * 9108 + 1, "IssuesEvent", -8),
+        (A + 28_000_000_000_000 + 2 * 9109 + 1, "IssuesEvent", -3600),
+        // pull request 9110 opened; pull request 9111 closed 215 s after the native merge event
+        (A + 32_000_000_000_000 + 2 * 9110, "PullRequestEvent", 0),
+        (
+            A + 32_000_000_000_000 + 2 * 9111 + 1,
+            "PullRequestEvent",
+            215,
+        ),
+    ] {
+        target = target.sql(&tw_restored(id, typ, secs));
+    }
+    // a push restored by get_repos: its head commit under a negative event id
+    target = target.sql(&tw_restored(-7001, "PushEvent", 0)).sql(&format!(
+        "insert into gha_commits(sha, event_id, author_name, message, is_distinct, dup_actor_id, dup_actor_login, dup_repo_id, dup_repo_name, dup_type, dup_created_at, inserted_at) \
+         values ('{SHA_R}', -7001, 'Author', 'restored commit', true, 22, 'bob', 101, 'org1/repo1', 'PushEvent', {}, '2025-01-01 00:00:00')",
+        tw_ts(0)
+    ));
+
+    let mut source = Db::new(&[101, 102, 104], &[11], &[], &[21, 22], &[E1]);
+    let events: Vec<(i64, String, bool)> = vec![
+        (
+            3001,
+            tw_event(
+                3001,
+                "IssueCommentEvent",
+                0,
+                Some("created"),
+                Some(("comment_id", 9101)),
+                None,
+            ),
+            false,
+        ),
+        (
+            3002,
+            tw_event(
+                3002,
+                "PullRequestReviewCommentEvent",
+                0,
+                Some("created"),
+                Some(("comment_id", 9102)),
+                None,
+            ),
+            false,
+        ),
+        (
+            3003,
+            tw_event(
+                3003,
+                "CommitCommentEvent",
+                0,
+                Some("created"),
+                Some(("comment_id", 9103)),
+                None,
+            ),
+            false,
+        ),
+        (
+            3004,
+            tw_event(
+                3004,
+                "PullRequestReviewEvent",
+                0,
+                Some("created"),
+                None,
+                None,
+            ),
+            false,
+        ),
+        // another activity of the restored review
+        (
+            3005,
+            tw_event(
+                3005,
+                "PullRequestReviewEvent",
+                0,
+                Some("dismissed"),
+                None,
+                None,
+            ),
+            true,
+        ),
+        (
+            3006,
+            tw_event(
+                3006,
+                "ForkEvent",
+                0,
+                Some("forked"),
+                Some(("forkee_id", 9105)),
+                None,
+            ),
+            false,
+        ),
+        (
+            3007,
+            tw_event(
+                3007,
+                "ReleaseEvent",
+                0,
+                Some("published"),
+                Some(("release_id", 9106)),
+                None,
+            ),
+            false,
+        ),
+        (
+            3008,
+            tw_event(
+                3008,
+                "IssuesEvent",
+                0,
+                Some("opened"),
+                Some(("issue_id", 9107)),
+                None,
+            ),
+            false,
+        ),
+        // the same closure / another closure / a reopening
+        (
+            3009,
+            tw_event(
+                3009,
+                "IssuesEvent",
+                0,
+                Some("closed"),
+                Some(("issue_id", 9108)),
+                None,
+            ),
+            false,
+        ),
+        (
+            3010,
+            tw_event(
+                3010,
+                "IssuesEvent",
+                0,
+                Some("closed"),
+                Some(("issue_id", 9109)),
+                None,
+            ),
+            true,
+        ),
+        (
+            3011,
+            tw_event(
+                3011,
+                "IssuesEvent",
+                0,
+                Some("reopened"),
+                Some(("issue_id", 9108)),
+                None,
+            ),
+            true,
+        ),
+        (
+            3012,
+            tw_event(
+                3012,
+                "PullRequestEvent",
+                0,
+                Some("opened"),
+                Some(("pull_request_id", 9110)),
+                None,
+            ),
+            false,
+        ),
+        (
+            3013,
+            tw_event(
+                3013,
+                "PullRequestEvent",
+                0,
+                Some("merged"),
+                Some(("pull_request_id", 9111)),
+                None,
+            ),
+            false,
+        ),
+        // pushes without commits: head restored in the target / not
+        (
+            3014,
+            tw_event(3014, "PushEvent", 0, None, None, Some(SHA_R)),
+            false,
+        ),
+        (
+            3015,
+            tw_event(3015, "PushEvent", 0, None, None, Some(SHA_Q)),
+            true,
+        ),
+        // no restored twin
+        (
+            3016,
+            tw_event(
+                3016,
+                "IssueCommentEvent",
+                0,
+                Some("created"),
+                Some(("comment_id", 9120)),
+                None,
+            ),
+            true,
+        ),
+        (
+            3017,
+            tw_event(3017, "WatchEvent", 0, Some("started"), None, None),
+            true,
+        ),
+    ];
+    let mut skipped = Vec::new();
+    let mut copied = Vec::new();
+    for (id, sql, copy) in events {
+        source = source.sql(&sql);
+        if copy {
+            copied.push(id);
+        } else {
+            skipped.push(id);
+        }
+    }
+    source = source
+        .sql(&tw_review(9104, 3004))
+        .sql(&tw_review(9104, 3005));
+    (target, source, skipped, copied)
+}
+
+#[test]
+fn natives_already_restored_in_the_target_are_not_copied() {
+    // The peer database has the native events (from an archive or the events
+    // feed), this one restored the same activities from the GitHub API or
+    // from git before they arrived: copying them would count each comment,
+    // review, fork, release, opening, closing and push twice.
+    let (target, source, skipped, copied) = twin_world();
+    let case = Case::main("twins")
+        .db("tgt", target)
+        .db("src", source)
+        .runs(2);
+    let Some(rs) = both(&case) else {
+        return;
+    };
+    assert_eq!(rs.code(), Some(0));
+    assert_eq!((skipped.len(), copied.len()), (11, 6));
+    // the restored push of the target is on the same day
+    assert!(rs.has_line(&format!(
+        "{P}: events: source-only 17 (native 17, orphan 0, artificial 0), target-only 1"
+    )));
+    assert!(rs.has_line(&format!(
+        "{P}: skipped 11 native event(s) already restored in the target"
+    )));
+    assert!(rs.has_line(&format!("{P}: table gha_events: rows 6, inserted 6")));
+    assert!(rs.has_line(&format!("{P}: table gha_payloads: rows 6, inserted 6")));
+    assert!(rs.has_line(&format!("{P}: table gha_reviews: rows 1, inserted 1")));
+    assert!(rs.has_line(&format!(
+        "{P}: copied 6 event(s), inserted 13 row(s), postprocess 6 event id(s)"
+    )));
+    assert!(rs.has_line(
+        "reconcile_dbs: <dbs>_tgt: 1 source(s), copied 6 event(s), inserted 13 row(s), filtered out 0 event(s), skipped 0 orphan event(s), taken over 0 commit(s)"
+    ));
+    let ids = rs.event_ids();
+    for id in &copied {
+        assert!(ids.contains(id), "{id} was not copied");
+    }
+    for id in &skipped {
+        assert!(!ids.contains(id), "{id} was copied");
+    }
+    // the restored events and the restored push are untouched
+    assert_eq!(
+        rs.query(&format!(
+            "select count(*) from gha_events where id >= {ARTIFICIAL_BASE}"
+        )),
+        ["11"]
+    );
+    assert_eq!(
+        rs.commits(),
+        vec![
+            (SHA_R.to_string(), -7001, true),
+            (SHA_B.to_string(), T1.id, true)
+        ]
+        .into_iter()
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>()
+    );
+    // the second run finds the same eleven events, skips them again and copies nothing
+    let second = rs.lines_of(1);
+    assert!(second.contains(&format!(
+        "{P}: events: source-only 11 (native 11, orphan 0, artificial 0), target-only 1"
+    )));
+    assert!(second.contains(&format!(
+        "{P}: skipped 11 native event(s) already restored in the target"
+    )));
+    assert!(second.contains(
+        &"reconcile_dbs: <dbs>_tgt: 1 source(s), copied 0 event(s), inserted 0 row(s), filtered out 0 event(s), skipped 0 orphan event(s), taken over 0 commit(s)".to_string()
+    ));
+    assert!(!second
+        .iter()
+        .any(|l| l.starts_with(&format!("{P}: table "))));
+}
+
+#[test]
+fn natives_already_restored_are_reported_by_a_dry_run() {
+    let (target, source, skipped, copied) = twin_world();
+    let case = Case::main("twinsdry")
+        .db("tgt", target)
+        .db("src", source)
+        .env("GHA2DB_RECONCILE_DRY_RUN", "1");
+    let Some(rs) = both(&case) else {
+        return;
+    };
+    assert_eq!(rs.code(), Some(0));
+    assert!(rs.has_line(&format!(
+        "{P}: skipped 11 native event(s) already restored in the target"
+    )));
+    assert!(rs.has_line(&format!(
+        "{P}: would copy 6 event(s), inserted 0 row(s), postprocess 6 event id(s)"
+    )));
+    let ids = rs.event_ids();
+    for id in copied.iter().chain(skipped.iter()) {
+        assert!(!ids.contains(id), "{id} was copied by a dry run");
+    }
+}
+
+#[test]
+fn every_native_already_restored_leaves_nothing_to_copy() {
+    // The only missing event is a comment event the target restored itself.
+    let target = Db::new(&[101, 102, 104], &[11], &[], &[21, 22], &[E1, T1])
+        .texts(&[T1.id])
+        .sql(&tw_restored(
+            ARTIFICIAL_BASE + 4_000_000_000_000 + 9101,
+            "IssueCommentEvent",
+            0,
+        ));
+    let source = Db::new(&[101, 102, 104], &[11], &[], &[21, 22], &[E1]).sql(&tw_event(
+        3001,
+        "IssueCommentEvent",
+        0,
+        Some("created"),
+        Some(("comment_id", 9101)),
+        None,
+    ));
+    let Some(rs) = both(&Case::main("twinsall").db("tgt", target).db("src", source)) else {
+        return;
+    };
+    assert_eq!(rs.code(), Some(0));
+    assert!(rs.has_line(&format!(
+        "{P}: events: source-only 1 (native 1, orphan 0, artificial 0), target-only 0"
+    )));
+    assert!(rs.has_line(&format!(
+        "{P}: skipped 1 native event(s) already restored in the target"
+    )));
+    assert!(!rs.has_line_starting(&format!("{P}: table ")));
+    assert!(!rs.has_line_starting(&format!("{P}: copied ")));
+    assert!(rs.has_line(
+        "reconcile_dbs: <dbs>_tgt: 1 source(s), copied 0 event(s), inserted 0 row(s), filtered out 0 event(s), skipped 0 orphan event(s), taken over 0 commit(s)"
+    ));
+    assert!(!rs.event_ids().contains(&3001));
 }

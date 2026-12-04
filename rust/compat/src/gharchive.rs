@@ -11,10 +11,11 @@
 //! (and retried the same number of times).
 
 use std::collections::HashMap;
-use std::io::Write;
-use std::net::TcpListener;
+use std::io::{ErrorKind, Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use devstatscode::http::{self, Handler, Request, Response};
 
@@ -233,10 +234,185 @@ impl FakeGHArchive {
     }
 }
 
+/// One scripted answer of a [`SlowArchive`]: `200 OK` whose parts come late.
+#[derive(Debug, Clone)]
+pub struct Slow {
+    /// Nothing is sent (not even the status line) for this long.
+    pub before: Duration,
+    /// The whole body; its first `cut` bytes follow the headers at once.
+    pub body: Vec<u8>,
+    pub cut: usize,
+    /// The rest of the body follows after this pause.
+    pub pause: Duration,
+}
+
+impl Slow {
+    /// The headers and the first `cut` bytes of `body` at once, the rest after `pause`.
+    pub fn split(body: Vec<u8>, cut: usize, pause: Duration) -> Slow {
+        Slow {
+            before: Duration::ZERO,
+            body,
+            cut,
+            pause,
+        }
+    }
+
+    /// Nothing at all for `before`, then the whole answer.
+    pub fn silent(body: Vec<u8>, before: Duration) -> Slow {
+        Slow {
+            before,
+            cut: body.len(),
+            body,
+            pause: Duration::ZERO,
+        }
+    }
+}
+
+struct SlowState {
+    /// `YYYY-MM-DD-H` → answer.
+    hours: Mutex<HashMap<String, Slow>>,
+    /// Request paths in arrival order.
+    log: Mutex<Vec<String>>,
+}
+
+/// Wait `d` on a connection; `false` as soon as the client is gone.
+fn slow_wait(stream: &mut TcpStream, d: Duration) -> bool {
+    let end = Instant::now() + d;
+    let mut buf = [0u8; 64];
+    loop {
+        let left = end.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return true;
+        }
+        let _ = stream.set_read_timeout(Some(left.min(Duration::from_millis(50))));
+        match stream.read(&mut buf) {
+            Ok(0) => return false,
+            Ok(_) => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                ) => {}
+            Err(_) => return false,
+        }
+    }
+}
+
+/// The path of the request on this connection (its headers are read to their end).
+fn slow_request_path(stream: &mut TcpStream) -> Option<String> {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    let mut req = Vec::new();
+    let mut buf = [0u8; 1024];
+    while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+        match stream.read(&mut buf) {
+            Ok(0) | Err(_) => return None,
+            Ok(n) => req.extend_from_slice(&buf[..n]),
+        }
+        if req.len() > 65536 {
+            return None;
+        }
+    }
+    let text = String::from_utf8_lossy(&req);
+    let mut parts = text.lines().next()?.split_whitespace();
+    parts.next()?;
+    parts.next().map(|p| p.to_string())
+}
+
+impl SlowState {
+    fn serve(&self, mut stream: TcpStream) {
+        let _ = stream.set_nodelay(true);
+        let Some(path) = slow_request_path(&mut stream) else {
+            return;
+        };
+        lock(&self.log).push(path.clone());
+        let file = path.strip_prefix('/').unwrap_or(&path);
+        let answer = file
+            .strip_suffix(".json.gz")
+            .and_then(|k| lock(&self.hours).get(k).cloned());
+        let Some(a) = answer else {
+            let body = not_found_body(file);
+            let head = format!(
+                "HTTP/1.1 404 Not Found\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(&body);
+            return;
+        };
+        if !slow_wait(&mut stream, a.before) {
+            return;
+        }
+        let cut = a.cut.min(a.body.len());
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            a.body.len()
+        );
+        if stream.write_all(head.as_bytes()).is_err()
+            || stream.write_all(&a.body[..cut]).is_err()
+            || stream.flush().is_err()
+        {
+            return;
+        }
+        if !slow_wait(&mut stream, a.pause) {
+            return;
+        }
+        let _ = stream.write_all(&a.body[cut..]);
+    }
+}
+
+/// A stand-in for an archive that answers slowly, for the time limits of the
+/// tools (the answers of [`FakeGHArchive`] always arrive whole and at once):
+/// an hour (`YYYY-MM-DD-H`) answers `200 OK` as its [`Slow`] says and stops
+/// as soon as the client is gone, any other path gets the archive's 404 at
+/// once. Lives until the test process exits.
+pub struct SlowArchive {
+    base_url: String,
+    state: Arc<SlowState>,
+}
+
+impl SlowArchive {
+    /// Listen on an ephemeral `127.0.0.1` port.
+    pub fn start() -> SlowArchive {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind 127.0.0.1:0");
+        let port = listener.local_addr().unwrap().port();
+        let state = Arc::new(SlowState {
+            hours: Mutex::new(HashMap::new()),
+            log: Mutex::new(Vec::new()),
+        });
+        let st = state.clone();
+        thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let st = st.clone();
+                thread::spawn(move || st.serve(stream));
+            }
+        });
+        SlowArchive {
+            base_url: format!("http://127.0.0.1:{port}/"),
+            state,
+        }
+    }
+
+    /// `http://127.0.0.1:<port>/`.
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    /// Script the answer of hour `YYYY-MM-DD-H`.
+    pub fn hour(&self, key: &str, answer: Slow) {
+        lock(&self.state.hours).insert(key.to_string(), answer);
+    }
+
+    /// Sorted request paths received so far.
+    pub fn sorted_requests(&self) -> Vec<String> {
+        let mut v = lock(&self.state.log).clone();
+        v.sort();
+        v
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Read;
 
     #[test]
     fn serves_scripted_hours_and_404s() {
@@ -291,5 +467,66 @@ mod tests {
         let (_, body) = get("2015-01-01-16");
         assert_eq!(body.len(), 0, "rewound to the first answer");
         assert_eq!(srv.requests(), vec!["/2015-01-01-16.json.gz"]);
+    }
+
+    #[test]
+    fn slow_archive_answers_late() {
+        let srv = SlowArchive::start();
+        let body = gzip_lines(&["{\"a\":1}", "{\"b\":2}"]);
+        let pause = Duration::from_millis(400);
+        srv.hour(
+            "2026-12-03-12",
+            Slow::split(body.clone(), body.len() / 2, pause),
+        );
+        srv.hour("2026-12-03-13", Slow::silent(body.clone(), pause));
+        srv.hour(
+            "2026-12-03-14",
+            Slow::silent(body.clone(), Duration::from_secs(60)),
+        );
+        // (status, time to the headers, time to the end of the body, body)
+        let get = |key: &str| {
+            let began = Instant::now();
+            let mut r = ureq::get(&format!("{}{key}.json.gz", srv.base_url()))
+                .config()
+                .http_status_as_error(false)
+                .build()
+                .call()
+                .unwrap();
+            let headers = began.elapsed();
+            let mut got = Vec::new();
+            r.body_mut().as_reader().read_to_end(&mut got).unwrap();
+            (r.status().as_u16(), headers, began.elapsed(), got)
+        };
+        // the answer starts at once, its end waits for the pause
+        let (st, headers, whole, got) = get("2026-12-03-12");
+        assert_eq!((st, &got), (200, &body));
+        assert!(headers < pause && whole >= pause, "{headers:?} {whole:?}");
+        // nothing comes before the pause
+        let (st, headers, _, got) = get("2026-12-03-13");
+        assert_eq!((st, &got), (200, &body));
+        assert!(headers >= pause, "{headers:?}");
+        // any other path is not found, at once
+        let (st, _, whole, got) = get("2026-12-03-15");
+        assert_eq!(st, 404);
+        assert!(String::from_utf8_lossy(&got).contains("NoSuchKey"));
+        assert!(whole < pause, "{whole:?}");
+        // a client that gives up is not waited for: its request is still logged
+        let began = Instant::now();
+        let res = ureq::get(&format!("{}2026-12-03-14.json.gz", srv.base_url()))
+            .config()
+            .timeout_global(Some(Duration::from_millis(200)))
+            .build()
+            .call();
+        assert!(res.is_err());
+        assert!(began.elapsed() < Duration::from_secs(30));
+        assert_eq!(
+            srv.sorted_requests(),
+            vec![
+                "/2026-12-03-12.json.gz",
+                "/2026-12-03-13.json.gz",
+                "/2026-12-03-14.json.gz",
+                "/2026-12-03-15.json.gz"
+            ]
+        );
     }
 }

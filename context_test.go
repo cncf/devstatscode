@@ -233,6 +233,8 @@ func TestInit(t *testing.T) {
 		GitHubOAuth:              "not_use",
 		GitHubAPIURL:             "",
 		GHArchiveURL:             "",
+		OpenDiggerURL:            "",
+		SkipOpenDigger:           false,
 		ClearDBPeriod:            "1 week",
 		ClearAffsLockPeriod:      "16 hours",
 		ClearGiantLockPeriod:     "40 hours",
@@ -1039,6 +1041,34 @@ func TestInit(t *testing.T) {
 				defaultContext.CopyContext(),
 				map[string]interface{}{
 					"GHArchiveURL": "http://127.0.0.1:8081/",
+				},
+			),
+		},
+		{
+			"Setting OpenDigger URL",
+			map[string]string{
+				"GHA2DB_OPENDIGGER_URL": "http://127.0.0.1:8082/opendigger/",
+			},
+			dynamicSetFields(
+				t,
+				defaultContext.CopyContext(),
+				map[string]interface{}{
+					"OpenDiggerURL": "http://127.0.0.1:8082/opendigger/",
+				},
+			),
+		},
+		{
+			"Setting OpenDigger URL without trailing slash and skipping OpenDigger",
+			map[string]string{
+				"GHA2DB_OPENDIGGER_URL":  "http://127.0.0.1:8082",
+				"GHA2DB_SKIP_OPENDIGGER": "1",
+			},
+			dynamicSetFields(
+				t,
+				defaultContext.CopyContext(),
+				map[string]interface{}{
+					"OpenDiggerURL":  "http://127.0.0.1:8082/",
+					"SkipOpenDigger": true,
 				},
 			),
 		},

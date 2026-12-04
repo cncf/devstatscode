@@ -278,6 +278,10 @@ pub struct Ctx {
     pub github_api_url: String,
     /// From GHA2DB_GHARCHIVE_URL gha2db tool, override GH Archive base URL (mirrors / testing), default "" = http://data.gharchive.org/
     pub gharchive_url: String,
+    /// From GHA2DB_OPENDIGGER_URL gha2db tool, override the OpenDigger archive base URL (the second event source, hours since 2026-09-06; mirrors / testing), default "" = https://gharchive.open-digger.net/
+    pub opendigger_url: String,
+    /// From GHA2DB_SKIP_OPENDIGGER, gha2db tool, if set then only GH Archive is used (no OpenDigger hour is requested), default false
+    pub skip_opendigger: bool,
     /// From GHA2DB_MAXLOGAGE gha2db_sync tool, maximum age of devstats.gha_logs entries, default "1 week"
     pub clear_db_period: String,
     /// From GHA2DB_MAX_AFFS_LOCK_AGE devstats tool, maximum age of devstats.gha_metrics "affs_lock" age, default "16 hours"
@@ -826,6 +830,13 @@ impl Ctx {
             self.gharchive_url.push('/');
         }
 
+        // OpenDigger archive (the second gha2db event source): base URL override and the switch that turns it off
+        self.opendigger_url = getenv("GHA2DB_OPENDIGGER_URL");
+        if !self.opendigger_url.is_empty() && !self.opendigger_url.ends_with('/') {
+            self.opendigger_url.push('/');
+        }
+        self.skip_opendigger = env_set("GHA2DB_SKIP_OPENDIGGER");
+
         // Max DB logs age
         self.clear_db_period = env_string_or("GHA2DB_MAXLOGAGE", "1 week");
 
@@ -1153,6 +1164,8 @@ impl Ctx {
             ("GitHubOAuth", self.github_oauth.clone()),
             ("GitHubAPIURL", self.github_api_url.clone()),
             ("GHArchiveURL", self.gharchive_url.clone()),
+            ("OpenDiggerURL", self.opendigger_url.clone()),
+            ("SkipOpenDigger", self.skip_opendigger.to_string()),
             ("ClearDBPeriod", self.clear_db_period.clone()),
             ("ClearAffsLockPeriod", self.clear_affs_lock_period.clone()),
             ("ClearGiantLockPeriod", self.clear_giant_lock_period.clone()),
@@ -1971,6 +1984,21 @@ mod tests {
             },
         },
         Case {
+            name: "Setting OpenDigger URL",
+            env: &[("GHA2DB_OPENDIGGER_URL", "http://127.0.0.1:8082/opendigger/")],
+            set: |c| {
+                c.opendigger_url = "http://127.0.0.1:8082/opendigger/".to_string();
+            },
+        },
+        Case {
+            name: "Setting OpenDigger URL without trailing slash and skipping OpenDigger",
+            env: &[("GHA2DB_OPENDIGGER_URL", "http://127.0.0.1:8082"), ("GHA2DB_SKIP_OPENDIGGER", "1")],
+            set: |c| {
+                c.opendigger_url = "http://127.0.0.1:8082/".to_string();
+                c.skip_opendigger = true;
+            },
+        },
+        Case {
             name: "Setting clear DB logs period",
             env: &[("GHA2DB_MAXLOGAGE", "3 days"), ("GHA2DB_MAX_AFFS_LOCK_AGE", "2 days"), ("GHA2DB_MAX_GIANT_LOCK_AGE", "4 days")],
             set: |c| {
@@ -2491,7 +2519,7 @@ mod tests {
             },
         },
         ];
-        assert_eq!(cases.len(), 128);
+        assert_eq!(cases.len(), 130);
         let default = default_context();
         for (index, case) in cases.iter().enumerate() {
             let mut expected = default.copy_context();

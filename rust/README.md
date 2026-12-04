@@ -830,6 +830,19 @@ one collation-dependent case is ignored on non-glibc PostgreSQL servers.
     `GHA2DB_RECONCILE_SKIP_DBS=a,b`; `gha2db_sync` runs it (non-fatally)
     after `ghapi2db` and before `structure` unless `GHA2DB_RECONCILESKIP`
     (Ctx `SkipReconcile`).
+  * One activity, one event (2026-12-04): a missing native event whose
+    activity the target already holds as a restored event is not copied
+    (line `skipped N native event(s) already restored in the target`) — the
+    artificial event a `ghapi2db` restore pass stored for the same comment,
+    review, fork, release or issue/pull request opening or closing (the
+    rule and the ids of the gha2db OpenDigger pass, lib `ArtificialTwinID`),
+    or, for a push that has no commits in the source, a restored push that
+    holds its head commit. Pushes with commits keep the takeover. Before,
+    such a native event was copied next to the restored one and the same
+    comment, review or opening counted twice (the two sides restore at
+    different times, so one often has the native event and the other the
+    restored one). Cases `natives_already_restored_*` and
+    `every_native_already_restored_leaves_nothing_to_copy`.
   * Go⇄Rust tests: `cmd/reconcile_dbs/tests/compat.rs` — 42 cases on scratch
     source/target databases (`compat/fixtures/structure/full_structure.sql`
     schema, deterministic seeded world, see
@@ -1734,6 +1747,94 @@ one collation-dependent case is ignored on non-glibc PostgreSQL servers.
     rows in every `gha_*` table.
   * `GHA2DB_GHARCHIVE_URL` (new, in Go and Rust): overrides the
     `http://data.gharchive.org/` base URL (tests point it at a fake server).
+  * OpenDigger, the second event source (2026-12-04, Go and Rust; the code
+    sits next to the GH Archive loop in `cmd/gha2db/gha2db.go` / `src/main.rs`,
+    which is unchanged). OpenDigger publishes a GH Archive compatible hourly
+    archive of the public GitHub events it observed
+    (`https://gharchive.open-digger.net/YYYY-MM-DD-H.json.gz`, first hour
+    2026-09-06 00:00 UTC, an hour holds the events *observed* in it, about an
+    hour after the hour ends, sometimes days later; hundreds of MB an hour).
+    After its GH Archive hours every run reads OpenDigger hours too and stores
+    each event the database does not have yet, so the database gets the union
+    of both archives (same writer, same event ids: an id that exists is
+    skipped). Nothing is shared between projects.
+    * Settings: `GHA2DB_OPENDIGGER_URL` (Ctx `OpenDiggerURL`, default
+      `OpenDiggerURL` in `const.go` / `consts.rs`) and `GHA2DB_SKIP_OPENDIGGER`
+      (Ctx `SkipOpenDigger`: GH Archive only). Constants: `OpenDiggerFirstHour`
+      (no earlier hour is ever requested), `OpenDiggerMaxAgeHours` = 168,
+      `OpenDiggerLookbackHours` = 168, `OpenDiggerTimeoutFactor` = 5. The pass
+      also needs database output and the 2015+ format.
+    * Progress: table `gha_parsed_opendigger(dt)`, one row per OpenDigger hour
+      read to its end (what `gha_parsed` is for GH Archive), created by
+      `gha2db` when missing. The first run on a database also records the hour
+      before its first OpenDigger hour: the place where OpenDigger ingestion
+      starts there.
+    * Hours of a run (`openDiggerHours` / `opendigger_hours`): first the hours
+      not recorded yet between that place and the requested range — every hour
+      after the newest recorded one (OpenDigger continues where it left off,
+      whatever GH Archive hours the run was asked for) and the gaps below it
+      that are at most 168 hours older — then the requested range itself from
+      the first OpenDigger hour on, recorded or not (like GH Archive hours).
+      Nothing before a database's first OpenDigger run is read unless a range
+      asks for it.
+    * One hour: `404` = not published (quiet, not recorded, asked for again by
+      the next run); any other answer, a failed request, a broken gzip
+      stream or a reached time limit is tried `GHA2DB_HTTP_RETRY` times and
+      then left for the next run — never fatal. Time limits of an attempt
+      (`openDiggerLimits` / `opendigger_limits`): the answer has to start
+      within the GH Archive limit (attempt number * `GHA2DB_HTTP_TIMEOUT`
+      minutes), the whole file gets 5 times as long (15, 30, ... minutes by
+      default: a file is 400-600 MB, a limit of 3 minutes for all of it
+      fails on a link below about 3 MB/s per download). The file is read as
+      a stream, only the events of the
+      project's repositories and actors are kept and they are written when
+      the stream ended cleanly (every 5000 kept events at the latest), so
+      memory stays at tens of MB. An event created more than 168 hours before
+      the hour of its file is not stored (pushes arrive up to about 2 days
+      late; GitHub also stamps some events with a creation time months back).
+      One event is written by one thread at a time (`odEventLocks` /
+      `OD_EVENT_LOCKS`, by event id): the shared writer checks that an id
+      does not exist and then inserts it, and the hours of a run are read in
+      parallel. Real files do not repeat an event; the run does not stop if
+      they ever do.
+    * One activity, one event: by the time OpenDigger delivers an event a
+      restore pass may have stored the same activity — `ghapi2db` as an
+      artificial event with a deterministic id (class base + object id),
+      `get_repos` as a restored push holding the commits. Such a native event
+      is not stored again (`restoredTwin` / `restored_twin` with lib
+      `ArtificialTwinID` / `eventid::artificial_twin_id`): comment, review
+      comment and commit comment `created`; review `created`; fork; release
+      `published`; issue and pull request `opened`; `closed` / `merged` when
+      the artificial closing is at most 300 s away (an object can be closed
+      more than once); a push whose head commit is under a restored push.
+      Other actions of the same objects (reopened, labeled, review updated or
+      dismissed, ...) and all other events are stored. The GH Archive pass and
+      the `ghapi2db` events feed do not apply this rule.
+    * Derived tables: at the end of the pass the events it stored get the
+      targeted postprocess (`lib.RunEventIDsPostprocess` /
+      `restore::run_event_ids_postprocess` with
+      `util_sql/postprocess_{texts,labels,issues_prs}_ids.sql`, like the
+      events the `ghapi2db` events feed stores): OpenDigger events arrive
+      late and the regular postprocess of `structure` links only issues and
+      pull requests with ids above the ones it linked before. Not fatal: when
+      a script is not there the pass says `OpenDigger: targeted postprocess
+      not run for N event(s): <script> is not available`; with an empty
+      `gha_texts` (provisioning) the full rebuild of `structure` does it.
+    * Lines: `OpenDigger: N hour(s) to check: <first> - <last>, M before the
+      requested range`, `OpenDigger parsed: <url>: N JSONs, found F matching,
+      events E, already restored R, too old O`, `OpenDigger: <url>: attempt i
+      of n: <request not completed|HTTP status N|broken stream|time limit
+      reached>`, `OpenDigger:
+      <url>: not fetched, the hour stays pending`, and the summary
+      `OpenDigger: P hour(s) processed, A not available, F not fetched; ...`.
+    * Tests: unit tests in both languages (hours of a run, age guard, stream
+      outcomes against a local server, hand-over and flush, time limits, the
+      event locks, twin ids, the postprocess without its scripts), 18
+      `opendigger_*` Go⇄Rust cases with a second fake archive (the other
+      cases run with
+      `GHA2DB_SKIP_OPENDIGGER`); the time limits case needs about two minutes
+      (a slow server, `devstats_compat::gharchive::SlowArchive`), the retry
+      case up to 40 seconds (the wait before a second attempt is random).
   * Native event id bands (2026-09-18, Go `eventid.go` / Rust `eventid.rs`,
     used by the shared writer for gha2db archives and the ghapi2db `repo
     events` feed alike): GitHub restarted its event id sequence on

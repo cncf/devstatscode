@@ -54,6 +54,12 @@
 //! Copy rules (per batch of missing events, one transaction on the target):
 //! - a synthetic orphan push whose commits already exist in the target (under
 //!   any event) is skipped,
+//! - a native event whose activity the target already holds as a restored
+//!   event is skipped: the artificial event a ghapi2db restore pass wrote for
+//!   the same comment, review, fork, release or issue/pull request opening or
+//!   closing (`eventid::artificial_twin_id`), or, for a push that has no
+//!   commits in the source, a push restored by get_repos that holds its head
+//!   commit — copying it would count the same activity twice,
 //! - `gha_events` and all event scoped tables are copied with
 //!   `insert ... on conflict do nothing`, the referenced `gha_repos` (id,
 //!   name, org_id, org_login — the repo groups come from the `structure`
@@ -75,7 +81,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
-use devstatscode::chrono::Local;
+use devstatscode::chrono::{DateTime, Local, Utc};
+use devstatscode::eventid::{artificial_twin_id, artificial_twin_time_match};
 use devstatscode::pg::{self, fatal_on_pg_err, fatal_on_pg_error, PgConn, PgError, PgTx, SqlArg};
 use devstatscode::project_filter::{
     new_project_filter, project_for_db, read_projects, read_projects_if_present, ProjectFilter,
@@ -138,6 +145,7 @@ struct SourceStats {
     artificial: usize,
     filtered: usize,
     skipped: usize,
+    restored: usize,
     inserted: usize,
     taken: usize,
     taken_from: usize,
@@ -657,6 +665,206 @@ fn orphan_events_to_skip(ctx: &Ctx, src: &PgConn, tgt: &PgConn, orphans: &[i64])
     skip
 }
 
+/// Go `twinTypes`: native event types a restore pass can have stored the same
+/// activity for (see [`TwinCandidate`]).
+const TWIN_TYPES: &str = "'IssueCommentEvent', 'PullRequestReviewCommentEvent', 'CommitCommentEvent', 'PullRequestReviewEvent', 'ForkEvent', 'ReleaseEvent', 'IssuesEvent', 'PullRequestEvent', 'PushEvent'";
+
+/// Go `twinCandidate`: a missing native event and what identifies its restored
+/// twin in the target.
+#[derive(Debug, Clone, PartialEq)]
+struct TwinCandidate {
+    id: i64,
+    created_at: DateTime<Utc>,
+    /// The artificial event a ghapi2db restore pass stores this activity under (0 for a push).
+    twin_id: i64,
+    /// Closings: the twin's time must match too (`artificial_twin_time_match`).
+    timed: bool,
+    /// A push without commits: its head commit.
+    head: String,
+}
+
+/// The source row of a missing native event (the columns of [`twin_candidates_sql`]).
+#[derive(Debug, Clone)]
+struct TwinSource {
+    id: i64,
+    e_type: String,
+    created_at: DateTime<Utc>,
+    action: String,
+    comment_id: i64,
+    review_id: i64,
+    forkee_id: i64,
+    release_id: i64,
+    issue_id: i64,
+    pr_id: i64,
+    head: String,
+    has_commits: bool,
+}
+
+impl TwinCandidate {
+    /// Go `newTwinCandidate`: what to look for in the target for one missing
+    /// native event of the source (its type, payload action and object ids, for
+    /// a push its head commit and whether it has commits); `None`: no restore
+    /// pass stores a twin for such an event. A push with commits is not a
+    /// candidate: it is copied and its commits take over the rows of the
+    /// restored pushes ([`take_over`]).
+    fn new(row: &TwinSource) -> Option<TwinCandidate> {
+        let mut c = TwinCandidate {
+            id: row.id,
+            created_at: row.created_at,
+            twin_id: 0,
+            timed: false,
+            head: String::new(),
+        };
+        let object_id = match row.e_type.as_str() {
+            "PushEvent" => {
+                if row.has_commits || row.head.is_empty() {
+                    return None;
+                }
+                c.head = row.head.clone();
+                return Some(c);
+            }
+            "IssueCommentEvent" | "PullRequestReviewCommentEvent" | "CommitCommentEvent" => {
+                row.comment_id
+            }
+            "PullRequestReviewEvent" => row.review_id,
+            "ForkEvent" => row.forkee_id,
+            "ReleaseEvent" => row.release_id,
+            "IssuesEvent" => row.issue_id,
+            "PullRequestEvent" => row.pr_id,
+            _ => 0,
+        };
+        let (twin_id, timed) = artificial_twin_id(&row.e_type, &row.action, object_id)?;
+        c.twin_id = twin_id;
+        c.timed = timed;
+        Some(c)
+    }
+
+    /// Go `restoredInTarget`: does the target hold the restored twin of the
+    /// candidate; `twins`: creation times of the candidates' artificial events
+    /// found in the target, `heads`: the candidates' head commits the target has
+    /// under restored (negative id) pushes.
+    fn restored_in_target(
+        &self,
+        twins: &BTreeMap<i64, DateTime<Utc>>,
+        heads: &BTreeSet<String>,
+    ) -> bool {
+        if self.twin_id == 0 {
+            return heads.contains(&self.head);
+        }
+        match twins.get(&self.twin_id) {
+            None => false,
+            Some(created_at) => {
+                !self.timed || artificial_twin_time_match(self.created_at, *created_at)
+            }
+        }
+    }
+}
+
+/// Go `twinCandidatesSQL`: the source rows [`TwinCandidate::new`] needs for a
+/// chunk of missing native events.
+fn twin_candidates_sql(chunk: &[i64]) -> String {
+    format!(
+        "select e.id, e.type, e.created_at, coalesce(p.action, ''), coalesce(p.comment_id, 0), coalesce((select min(r.id) from gha_reviews r where r.event_id = e.id), 0), coalesce(p.forkee_id, 0), coalesce(p.release_id, 0), coalesce(p.issue_id, 0), coalesce(p.pull_request_id, 0), coalesce(p.head, ''), exists(select 1 from gha_commits c where c.event_id = e.id) from gha_events e left join gha_payloads p on p.event_id = e.id where e.id = any({}) and e.type in ({}) order by e.id",
+        int64_array_literal(chunk),
+        TWIN_TYPES
+    )
+}
+
+/// Go `restoredEventsToSkip`: native events (from the given missing ones) whose
+/// activity the target already holds as a restored event (see
+/// [`TwinCandidate`]) — copying them would count that activity twice.
+fn restored_events_to_skip(ctx: &Ctx, src: &PgConn, tgt: &PgConn, native: &[i64]) -> BTreeSet<i64> {
+    let mut skip: BTreeSet<i64> = BTreeSet::new();
+    for chunk in chunks(native, ID_BATCH) {
+        let mut rows = pg::query_sql_with_err(src, ctx, &twin_candidates_sql(&chunk), &[]);
+        let mut cands: Vec<TwinCandidate> = Vec::new();
+        let mut twin_ids: Vec<i64> = Vec::new();
+        let mut heads: Vec<String> = Vec::new();
+        while rows.next() {
+            let mut row = TwinSource {
+                id: 0,
+                e_type: String::new(),
+                created_at: DateTime::<Utc>::UNIX_EPOCH,
+                action: String::new(),
+                comment_id: 0,
+                review_id: 0,
+                forkee_id: 0,
+                release_id: 0,
+                issue_id: 0,
+                pr_id: 0,
+                head: String::new(),
+                has_commits: false,
+            };
+            fatal_on_pg_err(rows.scan(&mut [
+                &mut row.id,
+                &mut row.e_type,
+                &mut row.created_at,
+                &mut row.action,
+                &mut row.comment_id,
+                &mut row.review_id,
+                &mut row.forkee_id,
+                &mut row.release_id,
+                &mut row.issue_id,
+                &mut row.pr_id,
+                &mut row.head,
+                &mut row.has_commits,
+            ]));
+            let Some(c) = TwinCandidate::new(&row) else {
+                continue;
+            };
+            if c.twin_id != 0 {
+                twin_ids.push(c.twin_id);
+            } else {
+                heads.push(c.head.clone());
+            }
+            cands.push(c);
+        }
+        fatal_on_pg_err(rows.err());
+        fatal_on_pg_err(rows.close());
+        if cands.is_empty() {
+            continue;
+        }
+        let mut twins: BTreeMap<i64, DateTime<Utc>> = BTreeMap::new();
+        if !twin_ids.is_empty() {
+            let mut trows = pg::query_sql_with_err(
+                tgt,
+                ctx,
+                &format!(
+                    "select id, created_at from gha_events where id = any({}) order by id",
+                    int64_array_literal(&twin_ids)
+                ),
+                &[],
+            );
+            while trows.next() {
+                let mut id: i64 = 0;
+                let mut created_at = DateTime::<Utc>::UNIX_EPOCH;
+                fatal_on_pg_err(trows.scan(&mut [&mut id, &mut created_at]));
+                twins.insert(id, created_at);
+            }
+            fatal_on_pg_err(trows.err());
+            fatal_on_pg_err(trows.close());
+        }
+        let mut restored_heads: BTreeSet<String> = BTreeSet::new();
+        if !heads.is_empty() {
+            restored_heads.extend(query_strings(
+                tgt,
+                ctx,
+                &format!(
+                    "select distinct sha from gha_commits where event_id < 0 and sha = any({})",
+                    text_array_literal(&heads)
+                ),
+                &[],
+            ));
+        }
+        for c in &cands {
+            if c.restored_in_target(&twins, &restored_heads) {
+                skip.insert(c.id);
+            }
+        }
+    }
+    skip
+}
+
 /// Go `eventsToFilterOut`: the given source events the target project would
 /// not ingest itself: their repository name (`dup_repo_name`) or actor
 /// (`dup_actor_login`) fails the project's gha2db rules (`repo_hit`,
@@ -1077,6 +1285,34 @@ fn reconcile_source(
             "{}: skipped {} orphan event(s) whose commits are already present\n",
             prefix,
             stats.skipped
+        );
+    }
+    if missing.is_empty() {
+        return stats;
+    }
+
+    // Native events whose activity the target already holds as a restored event are not copied
+    let natives: Vec<i64> = missing
+        .iter()
+        .copied()
+        .filter(|&id| class_of(id) == "native")
+        .collect();
+    let restored = restored_events_to_skip(ctx, src, tgt, &natives);
+    if !restored.is_empty() {
+        let mut to_copy: Vec<i64> = Vec::with_capacity(missing.len());
+        for id in missing {
+            if restored.contains(&id) {
+                stats.restored += 1;
+                stats.native = stats.native.saturating_sub(1);
+                continue;
+            }
+            to_copy.push(id);
+        }
+        missing = to_copy;
+        printf!(
+            "{}: skipped {} native event(s) already restored in the target\n",
+            prefix,
+            stats.restored
         );
     }
     if missing.is_empty() {
@@ -1575,5 +1811,200 @@ projects:
         );
         assert!(shared_db_sources(&ctx, &all, "gha").is_empty());
         assert_eq!(shared_db_sources(&ctx, &all, "otherprj"), s(&["other"]));
+    }
+    /// A missing native event and the restored twin to look for in the target
+    /// (the cases of Go `TestTwinCandidates`).
+    #[test]
+    fn twin_candidates() {
+        use devstatscode::chrono::{Duration, TimeZone};
+        use devstatscode::consts::{
+            ARTIFICIAL_COMMENT_ID_BASE, ARTIFICIAL_COMMIT_COMMENT_ID_BASE, ARTIFICIAL_FORK_ID_BASE,
+            ARTIFICIAL_ISSUE_ID_BASE, ARTIFICIAL_PR_ID_BASE, ARTIFICIAL_RELEASE_ID_BASE,
+            ARTIFICIAL_REVIEW_COMMENT_ID_BASE, ARTIFICIAL_REVIEW_ID_BASE,
+        };
+        let at = Utc.with_ymd_and_hms(2026, 12, 3, 12, 30, 0).unwrap();
+        const COMMENT_ID: i64 = 11;
+        const REVIEW_ID: i64 = 12;
+        const FORKEE_ID: i64 = 13;
+        const RELEASE_ID: i64 = 14;
+        const ISSUE_ID: i64 = 15;
+        const PR_ID: i64 = 16;
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let row = |e_type: &str, action: &str, head: &str, has_commits: bool| TwinSource {
+            id: 77,
+            e_type: e_type.to_string(),
+            created_at: at,
+            action: action.to_string(),
+            comment_id: COMMENT_ID,
+            review_id: REVIEW_ID,
+            forkee_id: FORKEE_ID,
+            release_id: RELEASE_ID,
+            issue_id: ISSUE_ID,
+            pr_id: PR_ID,
+            head: head.to_string(),
+            has_commits,
+        };
+        // (type, action, head, has commits, expected (twin id, timed, head))
+        type Case = (
+            &'static str,
+            &'static str,
+            &'static str,
+            bool,
+            Option<(i64, bool, &'static str)>,
+        );
+        let cases: Vec<Case> = vec![
+            (
+                "IssueCommentEvent",
+                "created",
+                "",
+                false,
+                Some((ARTIFICIAL_COMMENT_ID_BASE + COMMENT_ID, false, "")),
+            ),
+            (
+                "PullRequestReviewCommentEvent",
+                "created",
+                "",
+                false,
+                Some((ARTIFICIAL_REVIEW_COMMENT_ID_BASE + COMMENT_ID, false, "")),
+            ),
+            (
+                "CommitCommentEvent",
+                "created",
+                "",
+                false,
+                Some((ARTIFICIAL_COMMIT_COMMENT_ID_BASE + COMMENT_ID, false, "")),
+            ),
+            (
+                "PullRequestReviewEvent",
+                "created",
+                "",
+                false,
+                Some((ARTIFICIAL_REVIEW_ID_BASE + REVIEW_ID, false, "")),
+            ),
+            ("PullRequestReviewEvent", "dismissed", "", false, None),
+            (
+                "ForkEvent",
+                "forked",
+                "",
+                false,
+                Some((ARTIFICIAL_FORK_ID_BASE + FORKEE_ID, false, "")),
+            ),
+            (
+                "ReleaseEvent",
+                "published",
+                "",
+                false,
+                Some((ARTIFICIAL_RELEASE_ID_BASE + RELEASE_ID, false, "")),
+            ),
+            (
+                "IssuesEvent",
+                "opened",
+                "",
+                false,
+                Some((ARTIFICIAL_ISSUE_ID_BASE + 2 * ISSUE_ID, false, "")),
+            ),
+            (
+                "IssuesEvent",
+                "closed",
+                "",
+                false,
+                Some((ARTIFICIAL_ISSUE_ID_BASE + 2 * ISSUE_ID + 1, true, "")),
+            ),
+            ("IssuesEvent", "reopened", "", false, None),
+            (
+                "PullRequestEvent",
+                "opened",
+                "",
+                false,
+                Some((ARTIFICIAL_PR_ID_BASE + 2 * PR_ID, false, "")),
+            ),
+            (
+                "PullRequestEvent",
+                "merged",
+                "",
+                false,
+                Some((ARTIFICIAL_PR_ID_BASE + 2 * PR_ID + 1, true, "")),
+            ),
+            (
+                "PullRequestEvent",
+                "closed",
+                "",
+                false,
+                Some((ARTIFICIAL_PR_ID_BASE + 2 * PR_ID + 1, true, "")),
+            ),
+            ("PullRequestEvent", "labeled", "", false, None),
+            // pushes: only without commits and with a head commit
+            ("PushEvent", "", sha, false, Some((0, false, sha))),
+            ("PushEvent", "", sha, true, None),
+            ("PushEvent", "", "", false, None),
+            ("WatchEvent", "started", "", false, None),
+            ("CreateEvent", "", sha, false, None),
+        ];
+        for (i, (e_type, action, head, has_commits, want)) in cases.iter().enumerate() {
+            let got = TwinCandidate::new(&row(e_type, action, head, *has_commits));
+            let want = want.map(|(twin_id, timed, head)| TwinCandidate {
+                id: 77,
+                created_at: at,
+                twin_id,
+                timed,
+                head: head.to_string(),
+            });
+            assert_eq!(got, want, "case {} ({e_type} {action})", i + 1);
+        }
+        // no object id: no twin
+        let mut no_id = row("IssueCommentEvent", "created", "", false);
+        no_id.comment_id = 0;
+        assert_eq!(TwinCandidate::new(&no_id), None);
+
+        // the decision in the target
+        let twins: BTreeMap<i64, DateTime<Utc>> = [
+            (
+                ARTIFICIAL_COMMENT_ID_BASE + COMMENT_ID,
+                at - Duration::hours(1),
+            ),
+            (
+                ARTIFICIAL_ISSUE_ID_BASE + 2 * ISSUE_ID + 1,
+                at + Duration::seconds(8),
+            ),
+            (
+                ARTIFICIAL_PR_ID_BASE + 2 * PR_ID + 1,
+                at + Duration::hours(1),
+            ),
+        ]
+        .into_iter()
+        .collect();
+        let heads: BTreeSet<String> = [sha.to_string()].into_iter().collect();
+        let other_sha = "f".repeat(40);
+        let decisions: [(&str, &str, &str, bool); 6] = [
+            ("IssueCommentEvent", "created", "", true), // untimed: any time
+            ("PullRequestReviewEvent", "created", "", false), // the target has no such artificial event
+            ("IssuesEvent", "closed", "", true),              // the same closure (8 s apart)
+            ("PullRequestEvent", "merged", "", false),        // another closure (an hour apart)
+            ("PushEvent", "", sha, true),                     // head commit under a restored push
+            ("PushEvent", "", &other_sha, false),             // head commit not restored
+        ];
+        for (i, (e_type, action, head, want)) in decisions.iter().enumerate() {
+            let c = TwinCandidate::new(&row(e_type, action, head, false)).unwrap_or_else(|| {
+                panic!("decision {} ({e_type} {action}): not a candidate", i + 1)
+            });
+            assert_eq!(
+                c.restored_in_target(&twins, &heads),
+                *want,
+                "decision {} ({e_type} {action})",
+                i + 1
+            );
+        }
+
+        assert_eq!(
+            twin_candidates_sql(&[1, 2]),
+            "select e.id, e.type, e.created_at, coalesce(p.action, ''), coalesce(p.comment_id, 0), \
+             coalesce((select min(r.id) from gha_reviews r where r.event_id = e.id), 0), coalesce(p.forkee_id, 0), \
+             coalesce(p.release_id, 0), coalesce(p.issue_id, 0), coalesce(p.pull_request_id, 0), coalesce(p.head, ''), \
+             exists(select 1 from gha_commits c where c.event_id = e.id) \
+             from gha_events e left join gha_payloads p on p.event_id = e.id \
+             where e.id = any('{1,2}'::bigint[]) and e.type in ('IssueCommentEvent', 'PullRequestReviewCommentEvent', \
+             'CommitCommentEvent', 'PullRequestReviewEvent', 'ForkEvent', 'ReleaseEvent', 'IssuesEvent', \
+             'PullRequestEvent', 'PushEvent') order by e.id"
+        );
     }
 }

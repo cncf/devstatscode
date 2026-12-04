@@ -69,3 +69,73 @@ func SplitNativeEventID(id int64) (band, rawID int64) {
 	}
 	return id / NativeIDBandBase, id % NativeIDBandBase
 }
+
+// ArtificialTwinID - id of the artificial event the ghapi2db restore passes store for the activity that a native
+// event of the given type and payload action describes. The passes restore what the archives did not deliver yet
+// from the GitHub API under deterministic ids (class base + object id, see const.go). When that artificial event
+// exists, a native event of the same activity that arrives later (a late archive hour, a peer database) must not be
+// stored as well: the same comment, review, fork, release, opening or closing would be counted twice.
+// objectID is the id of the payload object the event is about: the comment (IssueCommentEvent,
+// PullRequestReviewCommentEvent, CommitCommentEvent), the review (PullRequestReviewEvent), the forkee (ForkEvent),
+// the release (ReleaseEvent), the issue (IssuesEvent) or the pull request (PullRequestEvent).
+// timed: the artificial `closed` event carries the object's closing time and an object can be closed more than
+// once, so the native event is its twin only when both times differ by at most ArtificialTwinTolerance seconds.
+// ok is false when no restore pass creates a twin for such an event (other types and actions, no object id).
+func ArtificialTwinID(eType, action string, objectID int64) (twinID int64, timed, ok bool) {
+	if objectID <= 0 || objectID >= SyncEventIDThreshold {
+		return 0, false, false
+	}
+	created := action == "" || action == "created"
+	switch eType {
+	case "IssueCommentEvent":
+		if created {
+			twinID = ArtificialCommentIDBase + objectID
+		}
+	case "PullRequestReviewCommentEvent":
+		if created {
+			twinID = ArtificialReviewCommentIDBase + objectID
+		}
+	case "CommitCommentEvent":
+		if created {
+			twinID = ArtificialCommitCommentIDBase + objectID
+		}
+	case "PullRequestReviewEvent":
+		if created {
+			twinID = ArtificialReviewIDBase + objectID
+		}
+	case "ForkEvent":
+		twinID = ArtificialForkIDBase + objectID
+	case "ReleaseEvent":
+		if action == "" || action == "published" {
+			twinID = ArtificialReleaseIDBase + objectID
+		}
+	case "IssuesEvent":
+		switch action {
+		case "opened":
+			twinID = ArtificialIssueIDBase + 2*objectID
+		case "closed":
+			twinID, timed = ArtificialIssueIDBase+2*objectID+1, true
+		}
+	case "PullRequestEvent":
+		switch action {
+		case "opened":
+			twinID = ArtificialPRIDBase + 2*objectID
+		case "closed", Merged:
+			twinID, timed = ArtificialPRIDBase+2*objectID+1, true
+		}
+	}
+	if twinID <= 0 || twinID >= SyncEventIDThreshold {
+		return 0, false, false
+	}
+	return twinID, timed, true
+}
+
+// ArtificialTwinTimeMatch - do a native event and its timed artificial twin (see ArtificialTwinID) describe the same
+// closure: their times differ by at most ArtificialTwinTolerance seconds
+func ArtificialTwinTimeMatch(native, artificial time.Time) bool {
+	diff := native.Sub(artificial)
+	if diff < 0 {
+		diff = -diff
+	}
+	return diff <= time.Duration(ArtificialTwinTolerance)*time.Second
+}

@@ -18,6 +18,13 @@
 //! two pre-2015 (old format) hours, three new-format hours, one hour with
 //! JSONs the tools cannot decode and the (real) empty 2012-03-10-15 hour.
 //!
+//! OpenDigger (the second event source) is switched off for every case
+//! (`GHA2DB_SKIP_OPENDIGGER`) except the ones that script OpenDigger hours
+//! (`Case::od_hour` / `Case::od`): those get a second fake archive, reached
+//! through `GHA2DB_OPENDIGGER_URL`, and its request log is compared too.
+//! The time limits case points both binaries at one slow server
+//! (`devstats_compat::gharchive::SlowArchive`) instead.
+//!
 //! The tests need a PostgreSQL server (`test.sh` finds one; skipped
 //! otherwise).
 
@@ -25,8 +32,9 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
+use std::time::{Duration, Instant};
 
-use devstats_compat::gharchive::{gzip, Archive, FakeGHArchive};
+use devstats_compat::gharchive::{gzip, gzip_lines, Archive, FakeGHArchive, Slow, SlowArchive};
 use devstats_compat::pg::{self as cpg, TestDb};
 use devstats_compat::{fixture, go_binary, is_go_duration, run, rust_binary, Invocation, Outcome};
 use devstatscode::hash::hash_strings;
@@ -143,6 +151,10 @@ struct Case {
     affs: bool,
     affs_seed: Vec<String>,
     hours: Vec<(String, Vec<Archive>)>,
+    /// Use OpenDigger (no `GHA2DB_SKIP_OPENDIGGER`).
+    od: bool,
+    /// Scripted OpenDigger hours (`YYYY-MM-DD-H`), any other hour is not published (404).
+    od_hours: Vec<(String, Vec<Archive>)>,
     /// Extra files of the working directory (relative path, content).
     files: Vec<(String, Vec<u8>)>,
     skip_dates: Option<String>,
@@ -167,6 +179,8 @@ impl Case {
             affs: false,
             affs_seed: Vec::new(),
             hours: Vec::new(),
+            od: false,
+            od_hours: Vec::new(),
             files: Vec::new(),
             skip_dates: Some("skip_dates: []\n".to_string()),
             jsons_dir: true,
@@ -211,6 +225,19 @@ impl Case {
     /// Script the answers of an archive hour (`YYYY-MM-DD-H`).
     fn hour(mut self, key: &str, answers: Vec<Archive>) -> Self {
         self.hours.push((key.to_string(), answers));
+        self
+    }
+
+    /// Use OpenDigger: its hours that are not scripted are not published.
+    fn od(mut self) -> Self {
+        self.od = true;
+        self
+    }
+
+    /// Script the answers of an OpenDigger hour (`YYYY-MM-DD-H`); turns OpenDigger on.
+    fn od_hour(mut self, key: &str, answers: Vec<Archive>) -> Self {
+        self.od = true;
+        self.od_hours.push((key.to_string(), answers));
         self
     }
 
@@ -291,6 +318,7 @@ struct Side {
     db: TestDb,
     affs: Option<TestDb>,
     archive: FakeGHArchive,
+    od: FakeGHArchive,
     dir: TempDir,
     outs: Vec<Outcome>,
     bin_str: String,
@@ -341,6 +369,7 @@ impl Side {
             return "<gc>".to_string();
         }
         let l = l.replace(self.archive.base_url(), "<archive>/");
+        let l = l.replace(self.od.base_url(), "<opendigger>/");
         let l = l.replace(&self.bin_str, "<bin>");
         let l = l.replace(&self.db.name, "<db>");
         let l = match &self.affs {
@@ -374,7 +403,8 @@ impl Side {
             .collect();
         let mut j = 0;
         while j < v.len() {
-            if v[j].ends_with(": Cannot unmarshal:") && j + 2 < v.len() {
+            // (no leading `: `: the `NOW` mask takes the colon after a 2026+ hour with it)
+            if v[j].ends_with("Cannot unmarshal:") && j + 2 < v.len() {
                 v[j + 2] = "<decode error>".to_string();
                 j += 3;
             } else {
@@ -455,6 +485,31 @@ impl Side {
             .collect()
     }
 
+    /// The OpenDigger requests (paths, sorted, not masked: the hours matter).
+    fn od_requests(&self) -> Vec<String> {
+        self.od.sorted_requests()
+    }
+
+    /// Does the stdout of run `i` hold `line` once the OpenDigger and GH
+    /// Archive base URLs are replaced by `<opendigger>/` and `<archive>/`
+    /// (dates stay as they are, unlike in [`Side::lines`]).
+    fn has_line(&self, i: usize, line: &str) -> bool {
+        self.outs[i].stdout_str().lines().any(|l| {
+            let l = l.replace(self.archive.base_url(), "<archive>/");
+            let l = l.replace(self.od.base_url(), "<opendigger>/");
+            l.ends_with(line)
+        })
+    }
+
+    fn expect_od(&self, i: usize, line: &str) {
+        assert!(
+            self.has_line(i, line),
+            "run #{i} of {} lacks line {line:?}:\n{}",
+            self.bin_str,
+            self.outs[i].stdout_str()
+        );
+    }
+
     /// The files of `jsons/` (name → raw content; broken chunks may hold
     /// invalid UTF-8).
     fn jsons_raw(&self) -> BTreeMap<String, Vec<u8>> {
@@ -500,6 +555,10 @@ fn run_side(bin: &Path, case: &Case, suffix: &str) -> Option<Side> {
     for (k, answers) in &case.hours {
         archive.hour(k, answers.clone());
     }
+    let od = FakeGHArchive::start();
+    for (k, answers) in &case.od_hours {
+        od.hour(k, answers.clone());
+    }
     let dir = TempDir::new().unwrap();
     if case.jsons_dir {
         fs::create_dir(dir.path().join("jsons")).unwrap();
@@ -522,12 +581,16 @@ fn run_side(bin: &Path, case: &Case, suffix: &str) -> Option<Side> {
         }
         inv = inv
             .env("GHA2DB_GHARCHIVE_URL", archive.base_url())
+            .env("GHA2DB_OPENDIGGER_URL", od.base_url())
             .env("GHA2DB_LOCAL", "1")
             .env("GHA2DB_DATADIR", data_dir)
             .env("GHA2DB_HTTP_RETRY", "1")
             .env("TZ", case.tz);
         if case.st {
             inv = inv.env("GHA2DB_ST", "1");
+        }
+        if !case.od {
+            inv = inv.env("GHA2DB_SKIP_OPENDIGGER", "1");
         }
         if let Some(a) = &affs {
             inv = inv.env("GHA2DB_AFFILIATIONS_DB", &a.name);
@@ -544,6 +607,7 @@ fn run_side(bin: &Path, case: &Case, suffix: &str) -> Option<Side> {
         db,
         affs,
         archive,
+        od,
         dir,
         outs,
         bin_str,
@@ -623,6 +687,12 @@ fn check(case: Case) -> Option<(Side, Side)> {
         go.requests(),
         rs.requests(),
         "archive requests differ (case {})",
+        case.name
+    );
+    assert_eq!(
+        go.od_requests(),
+        rs.od_requests(),
+        "OpenDigger requests differ (case {})",
         case.name
     );
     if case.compare_jsons {
@@ -2912,4 +2982,1221 @@ fn affiliations_db_commit_roles() {
         assert!(s.count("select count(*) from gha_commits_roles") >= 8);
         assert!(s.count("select count(*) from gha_commits_roles where actor_id = 1001 and actor_login = 'rullzer'") > 0);
     });
+}
+
+// ---------------------------------------------------------------------------
+// OpenDigger — the second event source (union with GH Archive)
+// ---------------------------------------------------------------------------
+
+/// The hour of most OpenDigger cases: the 2025 fixture hour re-stamped to it.
+const OD_DAY: &str = "2026-12-03";
+const OD_H: &str = "2026-12-03-12";
+
+/// The 2025 fixture lines with every `2025-11-20T12:` time moved to `stamp`
+/// (`YYYY-MM-DDTHH:`).
+fn od_lines_at(stamp: &str) -> Vec<String> {
+    fixture_lines(H2025)
+        .into_iter()
+        .map(|l| {
+            l.replace(
+                "\"created_at\":\"2025-11-20T12:",
+                &format!("\"created_at\":\"{stamp}"),
+            )
+        })
+        .collect()
+}
+
+/// The 2025 fixture hour as events created in [`OD_H`].
+fn od_lines() -> Vec<String> {
+    od_lines_at("2026-12-03T12:")
+}
+
+fn parsed(lines: &[String]) -> Vec<serde_json::Value> {
+    lines
+        .iter()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+/// Index of the `nth` (0-based) event of this type and payload action.
+fn pick(evs: &[serde_json::Value], e_type: &str, action: Option<&str>, nth: usize) -> usize {
+    evs.iter()
+        .enumerate()
+        .filter(|(_, ev)| ev["type"] == e_type && ev["payload"]["action"].as_str() == action)
+        .map(|(i, _)| i)
+        .nth(nth)
+        .unwrap_or_else(|| panic!("no {e_type} {action:?} #{nth} in the fixture"))
+}
+
+/// The GitHub id of the event.
+fn raw_id(ev: &serde_json::Value) -> i64 {
+    ev["id"].as_str().unwrap().parse().unwrap()
+}
+
+/// The id the event is stored under after the 2026-09-20 band epoch.
+fn banded_id(ev: &serde_json::Value) -> i64 {
+    let band = match ev["type"].as_str().unwrap() {
+        "PushEvent" | "CreateEvent" | "DeleteEvent" => 2,
+        _ => 1,
+    };
+    raw_id(ev) + band * 1_000_000_000_000
+}
+
+/// The line as another event: a new event id and, when given, another payload action.
+fn derived(line: &str, new_id: i64, action: Option<(&str, &str)>) -> String {
+    let ev: serde_json::Value = serde_json::from_str(line).unwrap();
+    let old_id = format!("\"id\":\"{}\"", ev["id"].as_str().unwrap());
+    assert_eq!(line.matches(&old_id).count(), 1, "{old_id} in {line}");
+    let mut l = line.replace(&old_id, &format!("\"id\":\"{new_id}\""));
+    if let Some((from, to)) = action {
+        let old = format!("\"action\":\"{from}\"");
+        assert_eq!(l.matches(&old).count(), 1, "{old} in {l}");
+        l = l.replace(&old, &format!("\"action\":\"{to}\""));
+    }
+    l
+}
+
+/// The line as an event created at `at` (RFC 3339): only the event's own time changes.
+fn created_at(line: &str, at: &str) -> String {
+    let mut ev: serde_json::Value = serde_json::from_str(line).unwrap();
+    ev["created_at"] = serde_json::Value::String(at.to_string());
+    serde_json::to_string(&ev).unwrap()
+}
+
+/// The OpenDigger hours recorded as processed, oldest first.
+fn od_marks(s: &Side) -> Vec<String> {
+    s.column("select to_char(dt, 'YYYY-MM-DD HH24') from gha_parsed_opendigger order by dt")
+}
+
+fn od_table_exists(s: &Side) -> bool {
+    s.count("select count(*) from pg_tables where schemaname = 'public' and tablename = 'gha_parsed_opendigger'") == 1
+}
+
+fn od_path(hour: &str) -> String {
+    format!("/{hour}.json.gz")
+}
+
+#[test]
+fn opendigger_union_of_both_archives() {
+    // GH Archive delivers 40 of the hour's events and one event OpenDigger
+    // lacks, OpenDigger all 191: the database gets every event once. The
+    // second run reads both archives again and stores nothing.
+    let lines = od_lines();
+    assert!(!lines.iter().any(|l| l.contains("4999999999")));
+    let mut ga: Vec<String> = lines[..40].to_vec();
+    ga.push(derived(&lines[0], 4_999_999_999, None));
+    let s = check(
+        Case::new("odunion")
+            .hour(OD_H, vec![Archive::lines(&ga)])
+            .od_hour(OD_H, vec![Archive::lines(&lines)])
+            .args(&[OD_DAY, "12", OD_DAY, "12"])
+            .args(&[OD_DAY, "12", OD_DAY, "12"]),
+    );
+    both(&s, |s| {
+        assert_eq!(s.code(0), Some(0));
+        s.expect_od(
+            0,
+            "Parsed: <archive>/2026-12-03-12.json.gz: 41 JSONs, found 41 matching, events 41",
+        );
+        s.expect_od(
+            0,
+            "OpenDigger: 1 hour(s) to check: 2026-12-03 12 - 2026-12-03 12, 0 before the requested range",
+        );
+        s.expect_od(
+            0,
+            "OpenDigger parsed: <opendigger>/2026-12-03-12.json.gz: 191 JSONs, found 191 matching, events 151, already restored 0, too old 0",
+        );
+        s.expect_od(
+            0,
+            "OpenDigger: 1 hour(s) processed, 0 not available, 0 not fetched; 191 JSONs, found 191 matching, events 151, already restored 0, too old 0",
+        );
+        // the OpenDigger lines come after the GH Archive hour and before the end of the run
+        let lines0 = s.lines(0);
+        let pos = |prefix: &str| {
+            lines0
+                .iter()
+                .position(|l| l.starts_with(prefix))
+                .unwrap_or_else(|| panic!("no {prefix:?} line"))
+        };
+        assert!(pos("Parsed: ") < pos("OpenDigger: 1 hour(s) to check"));
+        assert!(pos("OpenDigger: 1 hour(s) processed") < pos("All done: "));
+        assert_eq!(s.count_prefix(0, "event id collision"), 0);
+        assert_eq!(s.count("select count(*) from gha_events"), 192);
+        assert_eq!(
+            s.count("select count(*) from gha_events where id = 1004999999999"),
+            1
+        );
+        assert_eq!(
+            s.column("select to_char(dt, 'YYYY-MM-DD HH24') from gha_parsed order by dt"),
+            vec!["2026-12-03 12"]
+        );
+        // where OpenDigger ingestion started on this database, then the hour
+        assert_eq!(od_marks(s), vec!["2026-12-03 11", "2026-12-03 12"]);
+        // an hour of the requested range is read again, nothing is stored twice
+        assert_eq!(s.code(1), Some(0));
+        s.expect_od(
+            1,
+            "Parsed: <archive>/2026-12-03-12.json.gz: 41 JSONs, found 41 matching, events 0",
+        );
+        s.expect_od(
+            1,
+            "OpenDigger parsed: <opendigger>/2026-12-03-12.json.gz: 191 JSONs, found 191 matching, events 0, already restored 0, too old 0",
+        );
+        assert_eq!(s.count_prefix(1, "event id collision"), 0);
+        assert_eq!(s.count("select count(*) from gha_events"), 192);
+        assert_eq!(od_marks(s), vec!["2026-12-03 11", "2026-12-03 12"]);
+        assert_eq!(s.od_requests(), vec![od_path(OD_H), od_path(OD_H)]);
+        assert!(s.errors(0).is_empty() && s.errors(1).is_empty());
+    });
+}
+
+#[test]
+fn opendigger_starts_at_its_first_hour() {
+    // A range across 2026-09-06 00:00 UTC: the two earlier hours are GH
+    // Archive only, OpenDigger is asked for the first hour it has and the one
+    // after (not published here). Events created before the 2026-09-20 id
+    // band epoch keep their GitHub ids.
+    let lines = od_lines_at("2026-09-06T00:");
+    let s = check(
+        Case::new("odfirst")
+            .od_hour("2026-09-06-0", vec![Archive::lines(&lines)])
+            .args(&["2026-09-05", "22", "2026-09-06", "1"]),
+    );
+    both(&s, |s| {
+        assert_eq!(s.code(0), Some(0));
+        assert_eq!(s.count_prefix(0, "Gave up on "), 4);
+        s.expect_od(
+            0,
+            "OpenDigger: 2 hour(s) to check: 2026-09-06 0 - 2026-09-06 1, 0 before the requested range",
+        );
+        s.expect_od(
+            0,
+            "OpenDigger parsed: <opendigger>/2026-09-06-0.json.gz: 191 JSONs, found 191 matching, events 191, already restored 0, too old 0",
+        );
+        s.expect_od(
+            0,
+            "OpenDigger: 1 hour(s) processed, 1 not available, 0 not fetched; 191 JSONs, found 191 matching, events 191, already restored 0, too old 0",
+        );
+        assert_eq!(
+            s.od_requests(),
+            vec![od_path("2026-09-06-0"), od_path("2026-09-06-1")]
+        );
+        assert_eq!(s.requests().len(), 4);
+        assert_eq!(od_marks(s), vec!["2026-09-05 23", "2026-09-06 00"]);
+        assert_eq!(s.count("select count(*) from gha_events"), 191);
+        assert_eq!(
+            s.count("select count(*) from gha_events where id >= 1000000000000"),
+            0
+        );
+        assert_eq!(s.count("select count(*) from gha_parsed"), 0);
+    });
+}
+
+#[test]
+fn opendigger_not_used_before_its_first_hour() {
+    // A range that ends before OpenDigger's first hour: no request, no table, no line.
+    let s = check(
+        Case::new("odbefore")
+            .od()
+            .args(&["2026-09-05", "20", "2026-09-05", "23"]),
+    );
+    both(&s, |s| {
+        assert_eq!(s.code(0), Some(0));
+        assert_eq!(s.count_prefix(0, "Gave up on "), 4);
+        assert!(!s.outs[0].stdout_str().contains("OpenDigger"));
+        assert!(s.od_requests().is_empty());
+        assert!(!od_table_exists(s));
+    });
+}
+
+#[test]
+fn opendigger_catches_up_from_where_it_left_off() {
+    // Hourly-sync shape: the requested hours are never published yet when they
+    // are asked for. Run 1 only records where OpenDigger ingestion starts; the
+    // next runs ask for later GH Archive hours and still pick up the earlier
+    // OpenDigger hours as soon as they are published.
+    let lines = od_lines();
+    let nf = || Archive::not_found("x");
+    let s = check(
+        Case::new("odcatchup")
+            .od_hour(OD_H, vec![nf(), Archive::lines(&lines[..100])])
+            .od_hour(
+                "2026-12-03-13",
+                vec![nf(), nf(), Archive::lines(&lines[100..])],
+            )
+            .args(&[OD_DAY, "12", OD_DAY, "13"])
+            .args(&[OD_DAY, "14", OD_DAY, "14"])
+            .args(&[OD_DAY, "15", OD_DAY, "15"]),
+    );
+    both(&s, |s| {
+        for i in 0..3 {
+            assert_eq!(s.code(i), Some(0));
+            assert!(s.errors(i).is_empty());
+            assert!(!s.outs[i].stdout_str().contains("OpenDigger parsed: <"));
+        }
+        s.expect_od(
+            0,
+            "OpenDigger: 2 hour(s) to check: 2026-12-03 12 - 2026-12-03 13, 0 before the requested range",
+        );
+        s.expect_od(
+            0,
+            "OpenDigger: 0 hour(s) processed, 2 not available, 0 not fetched; 0 JSONs, found 0 matching, events 0, already restored 0, too old 0",
+        );
+        // an hour that is not published is not reported one by one
+        assert_eq!(s.count_prefix(0, "OpenDigger"), 2);
+        s.expect_od(
+            1,
+            "OpenDigger: 3 hour(s) to check: 2026-12-03 12 - 2026-12-03 14, 2 before the requested range",
+        );
+        s.expect_od(
+            1,
+            "OpenDigger parsed: <opendigger>/2026-12-03-12.json.gz: 100 JSONs, found 100 matching, events 100, already restored 0, too old 0",
+        );
+        s.expect_od(
+            1,
+            "OpenDigger: 1 hour(s) processed, 2 not available, 0 not fetched; 100 JSONs, found 100 matching, events 100, already restored 0, too old 0",
+        );
+        s.expect_od(
+            2,
+            "OpenDigger: 3 hour(s) to check: 2026-12-03 13 - 2026-12-03 15, 2 before the requested range",
+        );
+        s.expect_od(
+            2,
+            "OpenDigger parsed: <opendigger>/2026-12-03-13.json.gz: 91 JSONs, found 91 matching, events 91, already restored 0, too old 0",
+        );
+        s.expect_od(
+            2,
+            "OpenDigger: 1 hour(s) processed, 2 not available, 0 not fetched; 91 JSONs, found 91 matching, events 91, already restored 0, too old 0",
+        );
+        assert_eq!(
+            od_marks(s),
+            vec!["2026-12-03 11", "2026-12-03 12", "2026-12-03 13"]
+        );
+        assert_eq!(s.count("select count(*) from gha_events"), 191);
+        // GH Archive had none of these hours
+        assert_eq!(s.count("select count(*) from gha_parsed"), 0);
+        let mut want = vec![
+            od_path(OD_H),
+            od_path(OD_H),
+            od_path("2026-12-03-13"),
+            od_path("2026-12-03-13"),
+            od_path("2026-12-03-13"),
+            od_path("2026-12-03-14"),
+            od_path("2026-12-03-14"),
+            od_path("2026-12-03-15"),
+        ];
+        want.sort();
+        assert_eq!(s.od_requests(), want);
+    });
+}
+
+#[test]
+fn opendigger_gaps_are_checked_again_for_a_week() {
+    // The database processed OpenDigger up to 2026-12-03 10:00 with gaps. The
+    // gaps of the last 168 hours before that hour are asked for again (one of
+    // them is published now), older ones are given up.
+    let lines = od_lines();
+    let s = check(
+        Case::new("odgaps")
+            .seed("create table gha_parsed_opendigger(dt timestamp not null, primary key(dt)); insert into gha_parsed_opendigger(dt) values ('2026-11-01 00:00:00'), ('2026-12-03 08:00:00'), ('2026-12-03 10:00:00')")
+            .od_hour("2026-12-03-9", vec![Archive::lines(&lines[..10])])
+            .args(&[OD_DAY, "12", OD_DAY, "12"]),
+    );
+    both(&s, |s| {
+        assert_eq!(s.code(0), Some(0));
+        // 2026-11-26 10:00 .. 2026-12-03 11:00 without the two processed hours, and the requested hour
+        s.expect_od(
+            0,
+            "OpenDigger: 169 hour(s) to check: 2026-11-26 10 - 2026-12-03 12, 168 before the requested range",
+        );
+        s.expect_od(
+            0,
+            "OpenDigger parsed: <opendigger>/2026-12-03-9.json.gz: 10 JSONs, found 10 matching, events 10, already restored 0, too old 0",
+        );
+        s.expect_od(
+            0,
+            "OpenDigger: 1 hour(s) processed, 168 not available, 0 not fetched; 10 JSONs, found 10 matching, events 10, already restored 0, too old 0",
+        );
+        let reqs = s.od_requests();
+        assert_eq!(reqs.len(), 169);
+        assert!(reqs.contains(&od_path("2026-11-26-10")));
+        assert!(reqs.contains(&od_path("2026-12-03-11")));
+        assert!(reqs.contains(&od_path(OD_H)));
+        for not_asked in [
+            "2026-11-26-9",
+            "2026-11-01-1",
+            "2026-12-03-8",
+            "2026-12-03-10",
+        ] {
+            assert!(!reqs.contains(&od_path(not_asked)), "{not_asked}");
+        }
+        assert_eq!(
+            od_marks(s),
+            vec![
+                "2026-11-01 00",
+                "2026-12-03 08",
+                "2026-12-03 09",
+                "2026-12-03 10"
+            ]
+        );
+        assert_eq!(s.count("select count(*) from gha_events"), 10);
+    });
+}
+
+#[test]
+fn opendigger_age_guard() {
+    // An OpenDigger file holds the events observed in its hour. An event
+    // created up to 168 hours before the hour of the file is stored (pushes
+    // arrive days late), an older one is not (GitHub stamps some events with
+    // a creation time months back). Debug lines included, under a non-UTC
+    // zone: OpenDigger hours print as plain UTC in both languages.
+    let lines = od_lines();
+    let evs = parsed(&lines);
+    let hour_od: Vec<String> = vec![
+        lines[0].clone(),
+        created_at(&lines[1], "2026-11-26T12:00:00Z"),
+        created_at(&lines[2], "2026-11-26T11:59:59Z"),
+        created_at(&lines[3], "2026-06-02T10:00:00Z"),
+        created_at(&lines[4], "2026-12-01T07:00:00Z"),
+    ];
+    let s = check(
+        Case::new("odage")
+            .tz("Europe/Warsaw")
+            .env("GHA2DB_DEBUG", "1")
+            .od_hour(OD_H, vec![Archive::lines(&hour_od)])
+            .args(&[OD_DAY, "12", OD_DAY, "12"]),
+    );
+    both(&s, |s| {
+        assert_eq!(s.code(0), Some(0));
+        s.expect_od(
+            0,
+            "OpenDigger parsed: <opendigger>/2026-12-03-12.json.gz: 5 JSONs, found 5 matching, events 3, already restored 0, too old 2",
+        );
+        s.expect_od(
+            0,
+            &format!(
+                "OpenDigger: '2026-12-03 12:00:00 +0000 UTC' event: {} created 2026-11-26 11:59:59: too old, not stored",
+                raw_id(&evs[2])
+            ),
+        );
+        s.expect_od(
+            0,
+            &format!(
+                "OpenDigger: '2026-12-03 12:00:00 +0000 UTC' event: {} created 2026-06-02 10:00:00: too old, not stored",
+                raw_id(&evs[3])
+            ),
+        );
+        s.expect_od(
+            0,
+            &format!(
+                "Processed: '2026-12-03 12:00:00 +0000 UTC' event: {}",
+                raw_id(&evs[0])
+            ),
+        );
+        assert_eq!(s.count("select count(*) from gha_events"), 3);
+        for (i, stored) in [(0, 1), (1, 1), (2, 0), (3, 0), (4, 1)] {
+            assert_eq!(
+                s.count(&format!(
+                    "select count(*) from gha_events where id % 1000000000000 = {}",
+                    raw_id(&evs[i])
+                )),
+                stored,
+                "event #{i}"
+            );
+        }
+        assert_eq!(
+            s.count("select count(*) from gha_events where created_at = '2026-11-26 12:00:00'"),
+            1
+        );
+        // not published is a debug line
+        assert_eq!(od_marks(s), vec!["2026-12-03 11", "2026-12-03 12"]);
+    });
+}
+
+#[test]
+fn opendigger_multi_threaded() {
+    // Three OpenDigger hours in parallel (no GH Archive data for them).
+    let lines = od_lines();
+    let s = check(
+        Case::new("odmt")
+            .mt()
+            .od_hour(OD_H, vec![Archive::lines(&lines[..60])])
+            .od_hour("2026-12-03-13", vec![Archive::lines(&lines[60..130])])
+            .od_hour("2026-12-03-14", vec![Archive::lines(&lines[130..])])
+            .args(&[OD_DAY, "12", OD_DAY, "15"]),
+    );
+    both(&s, |s| {
+        assert_eq!(s.code(0), Some(0));
+        s.expect_od(
+            0,
+            "OpenDigger: 4 hour(s) to check: 2026-12-03 12 - 2026-12-03 15, 0 before the requested range",
+        );
+        s.expect_od(
+            0,
+            "OpenDigger: 3 hour(s) processed, 1 not available, 0 not fetched; 191 JSONs, found 191 matching, events 191, already restored 0, too old 0",
+        );
+        assert_eq!(s.count("select count(*) from gha_events"), 191);
+        assert_eq!(
+            od_marks(s),
+            vec![
+                "2026-12-03 11",
+                "2026-12-03 12",
+                "2026-12-03 13",
+                "2026-12-03 14"
+            ]
+        );
+        assert_eq!(s.od_requests().len(), 4);
+    });
+}
+
+#[test]
+fn opendigger_hours_that_cannot_be_read() {
+    // A dropped connection, a truncated file, server answers other than 404, a
+    // body that is not gzip and an empty body: reported, never fatal, nothing
+    // of such an hour is stored and it is not recorded, so the next run asks
+    // for it again. (The dropped connection is the first request of each run:
+    // Go's HTTP transport repeats a request by itself when a reused connection
+    // turns out to be dead, which would show as one more request in the log.)
+    let lines = od_lines();
+    let s = check(
+        Case::new("odbroken")
+            .od_hour(OD_H, vec![Archive::hangup()])
+            .od_hour("2026-12-03-13", vec![Archive::truncated(&lines, 20000)])
+            .od_hour(
+                "2026-12-03-14",
+                vec![Archive::raw(503, "text/plain", "unavailable")],
+            )
+            .od_hour(
+                "2026-12-03-15",
+                vec![Archive::raw(200, "application/gzip", "this is not gzip")],
+            )
+            .od_hour("2026-12-03-16", vec![Archive::empty()])
+            .od_hour("2026-12-03-17", vec![Archive::lines(&lines[..20])])
+            .od_hour(
+                "2026-12-03-18",
+                vec![Archive::raw(403, "text/plain", "forbidden")],
+            )
+            .args(&[OD_DAY, "12", OD_DAY, "18"])
+            .args(&[OD_DAY, "19", OD_DAY, "19"]),
+    );
+    both(&s, |s| {
+        assert_eq!(s.code(0), Some(0));
+        assert!(s.errors(0).is_empty());
+        for (hour, reason) in [
+            ("12", "request not completed"),
+            ("13", "broken stream"),
+            ("14", "HTTP status 503"),
+            ("15", "broken stream"),
+            ("16", "broken stream"),
+            ("18", "HTTP status 403"),
+        ] {
+            s.expect_od(
+                0,
+                &format!(
+                    "OpenDigger: <opendigger>/2026-12-03-{hour}.json.gz: attempt 1 of 1: {reason}"
+                ),
+            );
+            s.expect_od(
+                0,
+                &format!(
+                    "OpenDigger: <opendigger>/2026-12-03-{hour}.json.gz: not fetched, the hour stays pending"
+                ),
+            );
+        }
+        s.expect_od(
+            0,
+            "OpenDigger parsed: <opendigger>/2026-12-03-17.json.gz: 20 JSONs, found 20 matching, events 20, already restored 0, too old 0",
+        );
+        s.expect_od(
+            0,
+            "OpenDigger: 1 hour(s) processed, 0 not available, 6 not fetched; 20 JSONs, found 20 matching, events 20, already restored 0, too old 0",
+        );
+        // nothing of the truncated hour was stored
+        assert_eq!(s.count("select count(*) from gha_events"), 20);
+        assert_eq!(od_marks(s), vec!["2026-12-03 11", "2026-12-03 17"]);
+        // no word the log scanners flag: these hours are simply read later
+        for l in s.outs[0]
+            .stdout_str()
+            .lines()
+            .filter(|l| l.contains("OpenDigger"))
+        {
+            let low = l.to_lowercase();
+            for word in ["error", "warning", "fail", "panic", "fatal"] {
+                assert!(!low.contains(word), "{l}");
+            }
+        }
+        // the next run asks for the six hours again (and for its own hour)
+        assert_eq!(s.code(1), Some(0));
+        s.expect_od(
+            1,
+            "OpenDigger: 7 hour(s) to check: 2026-12-03 12 - 2026-12-03 19, 6 before the requested range",
+        );
+        s.expect_od(
+            1,
+            "OpenDigger: 0 hour(s) processed, 1 not available, 6 not fetched; 0 JSONs, found 0 matching, events 0, already restored 0, too old 0",
+        );
+        let reqs = s.od_requests();
+        assert_eq!(reqs.len(), 14);
+        assert_eq!(
+            reqs.iter()
+                .filter(|r| **r == od_path("2026-12-03-17"))
+                .count(),
+            1
+        );
+        assert_eq!(reqs.iter().filter(|r| **r == od_path(OD_H)).count(), 2);
+    });
+}
+
+#[test]
+fn opendigger_skipped() {
+    // GHA2DB_SKIP_OPENDIGGER: GH Archive only, as before.
+    let lines = od_lines();
+    let s = check(
+        Case::new("odskip")
+            .hour(OD_H, vec![Archive::lines(&lines[..40])])
+            .od_hour(OD_H, vec![Archive::lines(&lines)])
+            .env("GHA2DB_SKIP_OPENDIGGER", "1")
+            .args(&[OD_DAY, "12", OD_DAY, "12"]),
+    );
+    both(&s, |s| {
+        assert_eq!(s.code(0), Some(0));
+        assert!(!s.outs[0].stdout_str().contains("OpenDigger"));
+        assert!(s.od_requests().is_empty());
+        assert!(!od_table_exists(s));
+        assert_eq!(s.count("select count(*) from gha_events"), 40);
+    });
+}
+
+#[test]
+fn opendigger_damaged_lines() {
+    // Damaged lines are handled like on the GH Archive path: two events glued
+    // with NUL bytes are both recovered, a cut event is reported and skipped,
+    // an empty line is not counted.
+    let lines = od_lines();
+    let mut body: Vec<u8> = Vec::new();
+    body.extend_from_slice(lines[0].as_bytes());
+    body.extend(std::iter::repeat_n(0u8, 9));
+    body.extend_from_slice(lines[1].as_bytes());
+    body.push(b'\n');
+    body.extend_from_slice(&lines[2].as_bytes()[..lines[2].len() / 2]);
+    body.extend_from_slice(b"\n\n");
+    body.extend_from_slice(lines[3].as_bytes());
+    let s = check(
+        Case::new("oddamaged")
+            .od_hour(OD_H, vec![Archive::gz(gzip(&body))])
+            .loose("Error(<now>): ")
+            .args(&[OD_DAY, "12", OD_DAY, "12"]),
+    );
+    both(&s, |s| {
+        assert_eq!(s.code(0), Some(0));
+        s.expect_od(
+            0,
+            "OpenDigger parsed: <opendigger>/2026-12-03-12.json.gz: 3 JSONs, found 3 matching, events 3, already restored 0, too old 0",
+        );
+        s.expect_od(
+            0,
+            "Recovered <opendigger>/2026-12-03-12.json.gz: 1 broken JSON chunk(s) skipped, 2 event(s) recovered",
+        );
+        assert_eq!(s.count_prefix(0, "Error("), 1);
+        assert_eq!(s.count("select count(*) from gha_events"), 3);
+        assert_eq!(od_marks(s), vec!["2026-12-03 11", "2026-12-03 12"]);
+    });
+}
+
+/// The artificial event a ghapi2db restore pass stores the activity of this
+/// native event under (id, closing: the time must match too) — the rule of
+/// `eventid::artificial_twin_id`, written out again for the test.
+fn twin_of(ev: &serde_json::Value) -> Option<(i64, bool)> {
+    const A: i64 = 281_474_976_710_656;
+    let p = &ev["payload"];
+    let action = p["action"].as_str().unwrap_or("");
+    let id = |key: &str| p[key]["id"].as_i64().unwrap();
+    match (ev["type"].as_str().unwrap(), action) {
+        ("IssueCommentEvent", "created") => Some((A + 4_000_000_000_000 + id("comment"), false)),
+        ("PullRequestReviewCommentEvent", "created") => {
+            Some((A + 8_000_000_000_000 + id("comment"), false))
+        }
+        ("CommitCommentEvent", "created") => Some((A + 12_000_000_000_000 + id("comment"), false)),
+        ("PullRequestReviewEvent", "created") => {
+            Some((A + 16_000_000_000_000 + id("review"), false))
+        }
+        ("ForkEvent", _) => Some((A + 20_000_000_000_000 + id("forkee"), false)),
+        ("ReleaseEvent", "published") => Some((A + 24_000_000_000_000 + id("release"), false)),
+        ("IssuesEvent", "opened") => Some((A + 28_000_000_000_000 + 2 * id("issue"), false)),
+        ("IssuesEvent", "closed") => Some((A + 28_000_000_000_000 + 2 * id("issue") + 1, true)),
+        ("PullRequestEvent", "opened") => {
+            Some((A + 32_000_000_000_000 + 2 * id("pull_request"), false))
+        }
+        ("PullRequestEvent", "closed" | "merged") => {
+            Some((A + 32_000_000_000_000 + 2 * id("pull_request") + 1, true))
+        }
+        _ => None,
+    }
+}
+
+/// Seed row of a restored (artificial) event.
+fn restored_event(id: i64, e_type: &str, at: &str) -> String {
+    format!(
+        "insert into gha_events(id, type, actor_id, repo_id, created_at, dup_actor_login, dup_repo_name) values ({id}, '{e_type}', 1, 2, '{at}', 'restorer', 'org/repo')"
+    )
+}
+
+#[test]
+fn opendigger_restored_twins_are_not_stored_again() {
+    // Four sources: GH Archive, OpenDigger, the GitHub API (ghapi2db) and git
+    // (get_repos). OpenDigger delivers an event an hour to days after it
+    // happened; by then a restore pass may have stored the same activity as
+    // an artificial event (deterministic id: class base + object id) or, for
+    // a push, as a restored push holding its head commit. Such a native event
+    // is not stored again; every other event is.
+    let mut lines = od_lines();
+    let base = parsed(&lines);
+    let i_ic = pick(&base, "IssueCommentEvent", Some("created"), 0);
+    let i_ic2 = pick(&base, "IssueCommentEvent", Some("created"), 1);
+    let i_rc = pick(&base, "PullRequestReviewCommentEvent", Some("created"), 0);
+    let i_cc = pick(&base, "CommitCommentEvent", Some("created"), 0);
+    let i_rv = pick(&base, "PullRequestReviewEvent", Some("created"), 0);
+    let i_rv_upd = pick(&base, "PullRequestReviewEvent", Some("updated"), 0);
+    let i_rv_dis = pick(&base, "PullRequestReviewEvent", Some("dismissed"), 0);
+    let i_fk = pick(&base, "ForkEvent", Some("forked"), 0);
+    let i_fk2 = pick(&base, "ForkEvent", Some("forked"), 1);
+    let i_rl = pick(&base, "ReleaseEvent", Some("published"), 0);
+    let i_io = pick(&base, "IssuesEvent", Some("opened"), 0);
+    let i_icl = pick(&base, "IssuesEvent", Some("closed"), 0);
+    let i_icl2 = pick(&base, "IssuesEvent", Some("closed"), 1);
+    let i_po = pick(&base, "PullRequestEvent", Some("opened"), 0);
+    let i_po2 = pick(&base, "PullRequestEvent", Some("opened"), 1);
+    let i_po3 = pick(&base, "PullRequestEvent", Some("opened"), 2);
+    let i_pu = pick(&base, "PushEvent", None, 0);
+    let i_pu2 = pick(&base, "PushEvent", None, 1);
+    // three more events: a merge and a closing of two pull requests, a reopening of the closed issue
+    for id in [4_999_000_001i64, 4_999_000_002, 4_999_000_003] {
+        assert!(!lines.iter().any(|l| l.contains(&id.to_string())));
+    }
+    lines.push(derived(
+        &lines[i_po2],
+        4_999_000_001,
+        Some(("opened", "merged")),
+    ));
+    lines.push(derived(
+        &lines[i_po3],
+        4_999_000_002,
+        Some(("opened", "closed")),
+    ));
+    lines.push(derived(
+        &lines[i_icl],
+        4_999_000_003,
+        Some(("closed", "reopened")),
+    ));
+    let evs = parsed(&lines);
+    let (i_merged, i_closed, i_reopened) = (evs.len() - 3, evs.len() - 2, evs.len() - 1);
+
+    // the restored events the database already holds: (artificial id, type, time)
+    let time_of = |i: usize| -> chrono::DateTime<chrono::Utc> {
+        chrono::DateTime::parse_from_rfc3339(evs[i]["created_at"].as_str().unwrap())
+            .unwrap()
+            .with_timezone(&chrono::Utc)
+    };
+    let sql_time = |t: chrono::DateTime<chrono::Utc>| t.format("%Y-%m-%d %H:%M:%S").to_string();
+    let mut seeded: BTreeMap<i64, chrono::DateTime<chrono::Utc>> = BTreeMap::new();
+    let mut seed: Vec<String> = Vec::new();
+    let mut restore = |i: usize, shift_seconds: i64| {
+        let (id, _) = twin_of(&evs[i]).unwrap();
+        let at = time_of(i) + chrono::Duration::seconds(shift_seconds);
+        seeded.insert(id, at);
+        seed.push(restored_event(
+            id,
+            evs[i]["type"].as_str().unwrap(),
+            &sql_time(at),
+        ));
+    };
+    // the object's own time is what a restore pass stores; these are not timed
+    for i in [i_ic, i_rc, i_cc, i_rv, i_fk, i_fk2, i_rl, i_io, i_po] {
+        restore(i, -2);
+    }
+    // closings: the same closure (seconds apart) and another closure of the same object (an hour apart)
+    restore(i_icl, -8);
+    restore(i_icl2, -3600);
+    restore(i_merged, 215);
+    restore(i_closed, 3600);
+    // the reviews of the `updated` and `dismissed` events were restored too (as `created`)
+    for i in [i_rv_upd, i_rv_dis] {
+        let id = 281_474_976_710_656
+            + 16_000_000_000_000
+            + evs[i]["payload"]["review"]["id"].as_i64().unwrap();
+        seeded.entry(id).or_insert_with(|| {
+            seed.push(restored_event(
+                id,
+                "PullRequestReviewEvent",
+                "2026-12-03 11:00:00",
+            ));
+            time_of(i)
+        });
+    }
+    // a push restored by get_repos: its head commit under a negative event id
+    let head = evs[i_pu]["payload"]["head"].as_str().unwrap().to_string();
+    seed.push(restored_event(-5001, "PushEvent", "2026-12-03 12:00:00"));
+    seed.push(format!(
+        "insert into gha_commits(sha, event_id, author_name, message, is_distinct, dup_actor_id, dup_actor_login, dup_repo_id, dup_repo_name, dup_type, dup_created_at) values ('{head}', -5001, 'a', 'm', true, 1, 'restorer', 2, 'org/repo', 'PushEvent', '2026-12-03 12:00:00')"
+    ));
+    let n_seeded = seed
+        .iter()
+        .filter(|s| s.contains("into gha_events"))
+        .count() as i64;
+
+    // what the rule says about every OpenDigger event of the hour
+    let is_restored = |ev: &serde_json::Value| -> bool {
+        if ev["type"] == "PushEvent" {
+            return ev["payload"]["head"].as_str() == Some(head.as_str());
+        }
+        match twin_of(ev) {
+            None => false,
+            Some((id, timed)) => match seeded.get(&id) {
+                None => false,
+                Some(at) => {
+                    let t =
+                        chrono::DateTime::parse_from_rfc3339(ev["created_at"].as_str().unwrap())
+                            .unwrap()
+                            .with_timezone(&chrono::Utc);
+                    !timed || (t - *at).num_seconds().abs() <= 300
+                }
+            },
+        }
+    };
+    let restored: Vec<usize> = (0..evs.len()).filter(|&i| is_restored(&evs[i])).collect();
+    let mut want_restored = vec![
+        i_ic, i_rc, i_cc, i_rv, i_fk, i_fk2, i_rl, i_io, i_icl, i_po, i_pu, i_merged,
+    ];
+    // the submissions of the two reviews restored above are in the hour as well
+    for i in [i_rv_upd, i_rv_dis] {
+        let review = &evs[i]["payload"]["review"]["id"];
+        want_restored.extend((0..evs.len()).filter(|&j| {
+            evs[j]["type"] == "PullRequestReviewEvent"
+                && evs[j]["payload"]["action"] == "created"
+                && evs[j]["payload"]["review"]["id"] == *review
+        }));
+    }
+    want_restored.sort();
+    want_restored.dedup();
+    assert!(want_restored.len() >= 12);
+    assert_eq!(
+        restored, want_restored,
+        "the fixture events the rule applies to"
+    );
+    let n = evs.len() as i64;
+    let n_restored = restored.len() as i64;
+
+    // GH Archive delivers one of the restored forks itself: that pass is unchanged, it stores the event
+    let mut case = Case::new("odtwins")
+        .hour(OD_H, vec![Archive::lines(&[lines[i_fk2].clone()])])
+        .od_hour(OD_H, vec![Archive::lines(&lines)])
+        .env("GHA2DB_DEBUG", "1")
+        .args(&[OD_DAY, "12", OD_DAY, "12"])
+        .args(&[OD_DAY, "12", OD_DAY, "12"]);
+    for sql in &seed {
+        case = case.seed(sql);
+    }
+    let s = check(case);
+    both(&s, |s| {
+        assert_eq!(s.code(0), Some(0));
+        s.expect_od(
+            0,
+            "Parsed: <archive>/2026-12-03-12.json.gz: 1 JSONs, found 1 matching, events 1",
+        );
+        s.expect_od(
+            0,
+            &format!(
+                "OpenDigger parsed: <opendigger>/2026-12-03-12.json.gz: {n} JSONs, found {n} matching, events {}, already restored {n_restored}, too old 0",
+                n - n_restored
+            ),
+        );
+        // the restored events, the fork GH Archive delivered and every other OpenDigger event
+        assert_eq!(
+            s.count("select count(*) from gha_events"),
+            n_seeded + 1 + n - n_restored
+        );
+        for &i in &restored {
+            let stored = i64::from(i == i_fk2);
+            assert_eq!(
+                s.count(&format!(
+                    "select count(*) from gha_events where id = {}",
+                    banded_id(&evs[i])
+                )),
+                stored,
+                "event #{i} {} {}",
+                evs[i]["type"],
+                evs[i]["payload"]["action"]
+            );
+            s.expect_od(
+                0,
+                &format!(
+                    "OpenDigger: '2026-12-03 12:00:00 +0000 UTC' event: {}: already restored, not stored",
+                    raw_id(&evs[i])
+                ),
+            );
+        }
+        // other activities of the same objects and events without a restored twin are stored
+        for i in [
+            i_ic2, i_rv_upd, i_rv_dis, i_icl2, i_po2, i_po3, i_pu2, i_closed, i_reopened,
+        ] {
+            assert_eq!(
+                s.count(&format!(
+                    "select count(*) from gha_events where id = {}",
+                    banded_id(&evs[i])
+                )),
+                1,
+                "event #{i} {} {}",
+                evs[i]["type"],
+                evs[i]["payload"]["action"]
+            );
+        }
+        // one comment row per restored comment: nothing was added under a second event
+        let comment = evs[i_ic]["payload"]["comment"]["id"].as_i64().unwrap();
+        assert_eq!(
+            s.count(&format!(
+                "select count(*) from gha_comments where id = {comment}"
+            )),
+            0
+        );
+        assert_eq!(
+            s.count(&format!(
+                "select count(*) from gha_commits where sha = '{head}'"
+            )),
+            1
+        );
+        assert_eq!(s.count_prefix(0, "event id collision"), 0);
+        // the second run changes nothing
+        assert_eq!(s.code(1), Some(0));
+        s.expect_od(
+            1,
+            &format!(
+                "OpenDigger parsed: <opendigger>/2026-12-03-12.json.gz: {n} JSONs, found {n} matching, events 0, already restored {n_restored}, too old 0"
+            ),
+        );
+        assert_eq!(
+            s.count("select count(*) from gha_events"),
+            n_seeded + 1 + n - n_restored
+        );
+    });
+}
+
+/// The targeted postprocess scripts (`util_sql/postprocess_*_ids.sql`) for the working directory.
+fn with_postprocess_scripts(mut case: Case) -> Case {
+    for script in [
+        "postprocess_texts_ids.sql",
+        "postprocess_labels_ids.sql",
+        "postprocess_issues_prs_ids.sql",
+    ] {
+        let content = fs::read(fixture(&format!("get_repos/util_sql/{script}"))).unwrap();
+        case = case.file(&format!("util_sql/{script}"), &content);
+    }
+    case
+}
+
+#[test]
+fn opendigger_stored_events_get_the_targeted_postprocess() {
+    // OpenDigger delivers events late, the regular postprocess of the
+    // structure tool links only issues and pull requests with ids above the
+    // ones it linked before: the events the pass stored get the targeted
+    // postprocess (texts, labels, issue to pull request links), once, at the
+    // end of the pass. A run that stores nothing does not run it.
+    let lines = od_lines();
+    let s = check(
+        with_postprocess_scripts(Case::new("odpost"))
+            .seed("insert into gha_texts(event_id, body, created_at, actor_id, actor_login, repo_id, repo_name, type) values (1, 'an older text', '2025-01-01 00:00:00', 1, 'someone', 2, 'some/repo', 'IssueCommentEvent')")
+            .hour(OD_H, vec![Archive::lines(&lines[..40])])
+            .od_hour(OD_H, vec![Archive::lines(&lines)])
+            .args(&[OD_DAY, "12", OD_DAY, "12"])
+            .args(&[OD_DAY, "12", OD_DAY, "12"]),
+    );
+    both(&s, |s| {
+        assert_eq!(s.code(0), Some(0));
+        s.expect_od(
+            0,
+            "OpenDigger: 1 hour(s) processed, 0 not available, 0 not fetched; 191 JSONs, found 191 matching, events 151, already restored 0, too old 0",
+        );
+        // only the events OpenDigger added, after the summary
+        s.expect_od(
+            0,
+            "targeted postprocess executed for 151 restored event id(s)",
+        );
+        let lines0 = s.lines(0);
+        let pos = |prefix: &str| lines0.iter().position(|l| l.starts_with(prefix)).unwrap();
+        assert!(pos("OpenDigger: 1 hour(s) processed") < pos("targeted postprocess executed"));
+        assert!(pos("targeted postprocess executed") < pos("All done: "));
+        // the texts of the stored comments, issues, pull requests and reviews are there
+        let texts = s.count("select count(*) from gha_texts where event_id >= 1000000000000");
+        assert!(texts > 20, "{texts} texts");
+        // GH Archive events are left to the regular postprocess, as before
+        let ga_ids: Vec<String> = parsed(&lines[..40])
+            .iter()
+            .map(|ev| banded_id(ev).to_string())
+            .collect();
+        assert_eq!(
+            s.count(&format!(
+                "select count(*) from gha_texts where event_id in ({})",
+                ga_ids.join(", ")
+            )),
+            0
+        );
+        assert_eq!(s.code(1), Some(0));
+        assert!(!s.outs[1].stdout_str().contains("targeted postprocess"));
+        assert_eq!(
+            s.count("select count(*) from gha_texts where event_id >= 1000000000000"),
+            texts
+        );
+    });
+}
+
+#[test]
+fn opendigger_postprocess_waits_for_the_first_structure_run() {
+    // Provisioning: the generated tables are still empty, the full rebuild of
+    // the structure tool comes later - the targeted postprocess says so.
+    let lines = od_lines();
+    let s = check(
+        with_postprocess_scripts(Case::new("odpostempty"))
+            .od_hour(OD_H, vec![Archive::lines(&lines[..30])])
+            .args(&[OD_DAY, "12", OD_DAY, "12"]),
+    );
+    both(&s, |s| {
+        assert_eq!(s.code(0), Some(0));
+        s.expect_od(
+            0,
+            "targeted postprocess skipped: gha_texts is empty, full structure rebuild pending",
+        );
+        assert_eq!(s.count("select count(*) from gha_texts"), 0);
+        assert_eq!(s.count("select count(*) from gha_events"), 30);
+    });
+}
+
+#[test]
+fn opendigger_postprocess_needs_its_scripts() {
+    // No `util_sql/postprocess_*_ids.sql` next to the tool: said once, the
+    // events are stored and the hour is recorded all the same.
+    let lines = od_lines();
+    let s = check(
+        Case::new("odpostnone")
+            .od_hour(OD_H, vec![Archive::lines(&lines[..30])])
+            .args(&[OD_DAY, "12", OD_DAY, "12"]),
+    );
+    both(&s, |s| {
+        assert_eq!(s.code(0), Some(0));
+        s.expect_od(
+            0,
+            "OpenDigger: targeted postprocess not run for 30 event(s): util_sql/postprocess_texts_ids.sql is not available",
+        );
+        assert_eq!(s.count("select count(*) from gha_events"), 30);
+        assert_eq!(od_marks(s), vec!["2026-12-03 11", "2026-12-03 12"]);
+    });
+}
+
+#[test]
+fn opendigger_needs_database_output() {
+    // GHA2DB_NODB (JSON files only): the union is a database matter, OpenDigger is not read.
+    let lines = od_lines();
+    let s = check(
+        Case::new("odnodb")
+            .hour(OD_H, vec![Archive::lines(&lines[..5])])
+            .od_hour(OD_H, vec![Archive::lines(&lines)])
+            .env("GHA2DB_JSON", "1")
+            .env("GHA2DB_NODB", "1")
+            .compare_jsons()
+            .args(&[OD_DAY, "12", OD_DAY, "12"]),
+    );
+    both(&s, |s| {
+        assert_eq!(s.code(0), Some(0));
+        assert!(!s.outs[0].stdout_str().contains("OpenDigger"));
+        assert!(s.od_requests().is_empty());
+        assert_eq!(s.jsons().len(), 5);
+        assert!(s.data()[0].is_empty());
+    });
+}
+
+#[test]
+fn opendigger_same_events_in_parallel_hours() {
+    // Real OpenDigger files do not repeat an event, but the pass must not stop
+    // a run if they ever do: four hour files with the same 191 events are read
+    // in parallel - every event is stored once, by whichever hour gets to it
+    // first (so the per hour counts are not compared), and nothing fails.
+    let lines = od_lines();
+    let s = check(
+        Case::new("odsame")
+            .mt()
+            .loose("OpenDigger parsed: ")
+            .od_hour(OD_H, vec![Archive::lines(&lines)])
+            .od_hour("2026-12-03-13", vec![Archive::lines(&lines)])
+            .od_hour("2026-12-03-14", vec![Archive::lines(&lines)])
+            .od_hour("2026-12-03-15", vec![Archive::lines(&lines)])
+            .args(&[OD_DAY, "12", OD_DAY, "15"]),
+    );
+    both(&s, |s| {
+        assert_eq!(s.code(0), Some(0), "{}", s.outs[0].stderr_str());
+        assert!(s.errors(0).is_empty());
+        s.expect_od(
+            0,
+            "OpenDigger: 4 hour(s) processed, 0 not available, 0 not fetched; 764 JSONs, found 764 matching, events 191, already restored 0, too old 0",
+        );
+        assert_eq!(s.count_prefix(0, "event id collision"), 0);
+        assert_eq!(s.count("select count(*) from gha_events"), 191);
+        assert_eq!(s.count("select count(*) from gha_payloads"), 191);
+        assert_eq!(
+            od_marks(s),
+            vec![
+                "2026-12-03 11",
+                "2026-12-03 12",
+                "2026-12-03 13",
+                "2026-12-03 14",
+                "2026-12-03 15"
+            ]
+        );
+    });
+}
+
+#[test]
+fn opendigger_retry_recovers() {
+    // GHA2DB_HTTP_RETRY=2. A download cut by the far side (seen with the real
+    // host) is read again from its start by the second attempt: nothing of the
+    // cut attempt is stored, the hour is recorded once. An hour whose attempts
+    // all end the same way stays pending. The two hours are read in parallel
+    // (the wait before a second attempt is random, up to 20 seconds).
+    let lines = od_lines();
+    let s = check(
+        Case::new("odretry")
+            .mt()
+            .od_hour(
+                OD_H,
+                vec![Archive::truncated(&lines, 20000), Archive::lines(&lines)],
+            )
+            .od_hour(
+                "2026-12-03-13",
+                vec![Archive::raw(503, "text/plain", "unavailable")],
+            )
+            .env("GHA2DB_HTTP_RETRY", "2")
+            .args(&[OD_DAY, "12", OD_DAY, "13"]),
+    );
+    both(&s, |s| {
+        assert_eq!(s.code(0), Some(0));
+        assert!(s.errors(0).is_empty());
+        s.expect_od(
+            0,
+            "OpenDigger: <opendigger>/2026-12-03-12.json.gz: attempt 1 of 2: broken stream",
+        );
+        s.expect_od(
+            0,
+            "OpenDigger parsed: <opendigger>/2026-12-03-12.json.gz: 191 JSONs, found 191 matching, events 191, already restored 0, too old 0",
+        );
+        assert!(!s.has_line(
+            0,
+            "OpenDigger: <opendigger>/2026-12-03-12.json.gz: not fetched, the hour stays pending"
+        ));
+        for attempt in 1..=2 {
+            s.expect_od(
+                0,
+                &format!(
+                    "OpenDigger: <opendigger>/2026-12-03-13.json.gz: attempt {attempt} of 2: HTTP status 503"
+                ),
+            );
+        }
+        s.expect_od(
+            0,
+            "OpenDigger: <opendigger>/2026-12-03-13.json.gz: not fetched, the hour stays pending",
+        );
+        s.expect_od(
+            0,
+            "OpenDigger: 1 hour(s) processed, 0 not available, 1 not fetched; 191 JSONs, found 191 matching, events 191, already restored 0, too old 0",
+        );
+        assert_eq!(s.count_prefix(0, "event id collision"), 0);
+        assert_eq!(s.count("select count(*) from gha_events"), 191);
+        assert_eq!(od_marks(s), vec!["2026-12-03 11", "2026-12-03 12"]);
+        assert_eq!(
+            s.od_requests(),
+            vec![
+                od_path(OD_H),
+                od_path(OD_H),
+                od_path("2026-12-03-13"),
+                od_path("2026-12-03-13")
+            ]
+        );
+    });
+}
+
+#[test]
+fn opendigger_time_limits() {
+    // An OpenDigger hour is hundreds of MB: with GHA2DB_HTTP_TIMEOUT=1 its
+    // answer has to start within a minute (the GH Archive limit) and the whole
+    // file has five. Two hours, read in parallel by each binary (about 62
+    // seconds each): the first one starts at once and takes 62 seconds - more
+    // than the limit for the start of the answer - and is read to its end; the
+    // second one does not answer for 90 seconds: it is given up after the
+    // minute and stays pending. (A file that does not finish within its own
+    // limit needs five minutes here: the unit tests of both binaries cover it
+    // with the same cases and short limits.) Both binaries use the same slow
+    // server, so its URL is the same in their output.
+    let lines = od_lines();
+    let body = gzip_lines(&lines[..30]);
+    let srv = SlowArchive::start();
+    srv.hour(
+        OD_H,
+        Slow::split(body.clone(), body.len() / 2, Duration::from_secs(62)),
+    );
+    srv.hour(
+        "2026-12-03-13",
+        Slow::silent(body.clone(), Duration::from_secs(90)),
+    );
+    let url = leak(srv.base_url());
+    let began = Instant::now();
+    let s = check(
+        Case::new("odlimits")
+            .mt()
+            .od()
+            .env("GHA2DB_OPENDIGGER_URL", url)
+            .env("GHA2DB_HTTP_TIMEOUT", "1")
+            .args(&[OD_DAY, "12", OD_DAY, "13"]),
+    );
+    let took = began.elapsed();
+    both(&s, |s| {
+        assert_eq!(s.code(0), Some(0));
+        assert!(s.errors(0).is_empty());
+        s.expect_od(
+            0,
+            "OpenDigger: 2 hour(s) to check: 2026-12-03 12 - 2026-12-03 13, 0 before the requested range",
+        );
+        s.expect_od(
+            0,
+            &format!(
+                "OpenDigger parsed: {url}2026-12-03-12.json.gz: 30 JSONs, found 30 matching, events 30, already restored 0, too old 0"
+            ),
+        );
+        s.expect_od(
+            0,
+            &format!(
+                "OpenDigger: {url}2026-12-03-13.json.gz: attempt 1 of 1: request not completed"
+            ),
+        );
+        s.expect_od(
+            0,
+            &format!("OpenDigger: {url}2026-12-03-13.json.gz: not fetched, the hour stays pending"),
+        );
+        s.expect_od(
+            0,
+            "OpenDigger: 1 hour(s) processed, 0 not available, 1 not fetched; 30 JSONs, found 30 matching, events 30, already restored 0, too old 0",
+        );
+        assert_eq!(s.count("select count(*) from gha_events"), 30);
+        assert_eq!(od_marks(s), vec!["2026-12-03 11", "2026-12-03 12"]);
+        // the fake OpenDigger of the harness was not asked for anything
+        assert!(s.od_requests().is_empty());
+    });
+    if s.is_some() {
+        // each binary asked for each hour once and waited for the slow file
+        assert_eq!(
+            srv.sorted_requests(),
+            vec![
+                od_path(OD_H),
+                od_path(OD_H),
+                od_path("2026-12-03-13"),
+                od_path("2026-12-03-13")
+            ]
+        );
+        assert!(took >= Duration::from_secs(124), "{took:?}");
+    }
 }

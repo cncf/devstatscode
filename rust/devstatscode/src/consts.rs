@@ -11,6 +11,27 @@ pub const GHA: &str = "gha";
 pub const LOCALHOST: &str = "localhost";
 /// Go `GHArchiveURL`: default GH Archive base URL (gha2db downloads `<base>YYYY-MM-DD-H.json.gz`).
 pub const GHARCHIVE_URL: &str = "http://data.gharchive.org/";
+/// Go `OpenDiggerURL`: default OpenDigger archive base URL — a GH Archive compatible hourly
+/// archive of the public GitHub events OpenDigger observed; gha2db reads
+/// `<base>YYYY-MM-DD-H.json.gz` from it as the second event source and stores the union of
+/// both archives (an event id the database already has is skipped).
+pub const OPENDIGGER_URL: &str = "https://gharchive.open-digger.net/";
+/// Go `OpenDiggerFirstHour`: the first hour OpenDigger publishes (RFC 3339, UTC), no earlier
+/// hour is ever requested.
+pub const OPENDIGGER_FIRST_HOUR: &str = "2026-09-06T00:00:00Z";
+/// Go `OpenDiggerMaxAgeHours`: an OpenDigger file holds the events OBSERVED in its hour (GH
+/// Archive: created in its hour). Pushes arrive up to about 2 days late; GitHub also stamps
+/// some events with a creation time weeks or years back: an event created more than this
+/// many hours before the hour of its file is not stored.
+pub const OPENDIGGER_MAX_AGE_HOURS: i64 = 168;
+/// Go `OpenDiggerLookbackHours`: an hour OpenDigger did not publish is requested again by
+/// every run until it is this many hours older than the newest hour processed (hours newer
+/// than the newest processed one are always requested).
+pub const OPENDIGGER_LOOKBACK_HOURS: i64 = 168;
+/// Go `OpenDiggerTimeoutFactor`: an OpenDigger hour is hundreds of MB — its answer has to
+/// start within the GH Archive time limit of the attempt (attempt number *
+/// `GHA2DB_HTTP_TIMEOUT` minutes), the whole file gets this many times as long.
+pub const OPENDIGGER_TIMEOUT_FACTOR: i64 = 5;
 pub const DEVSTATS: &str = "devstats";
 pub const DEVSTATS_CODE: &str = "devstatscode";
 pub const TIMEOUT_ERROR: &str = "{\"error\":\"timeout\"}\n";
@@ -49,6 +70,10 @@ pub const ARTIFICIAL_ISSUE_ID_BASE: i64 = ARTIFICIAL_ID_BASE + 28_000_000_000_00
 pub const ARTIFICIAL_PR_ID_BASE: i64 = ARTIFICIAL_ID_BASE + 32_000_000_000_000;
 /// Event ids >= this are 'sync' events; artificial sub-bands must stay below.
 pub const SYNC_EVENT_ID_THRESHOLD: i64 = 329_900_000_000_000;
+/// Go `ArtificialTwinTolerance`: seconds — a native `closed`/`merged` event and the
+/// artificial `closed` event of the same issue or pull request are the same closure when
+/// their times differ by no more than this (see `eventid::artificial_twin_id`).
+pub const ARTIFICIAL_TWIN_TOLERANCE: i64 = 300;
 /// Width of one native (GitHub sourced) event id band: 10^12 (Go `NativeIDBandBase`).
 /// GitHub restarted its event id sequence on 2025-10-09 and since then allocates ids
 /// from two independent sequences (Push/Create/Delete vs every other type) that reuse

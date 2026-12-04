@@ -1,11 +1,14 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"compress/gzip"
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
+	"io"
 	"io/ioutil"
 	"math/rand"
 	"net/http"
@@ -13,6 +16,7 @@ import (
 	"regexp"
 	"runtime"
 	"runtime/debug"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -642,6 +646,567 @@ func getGHAJSON(ch chan time.Time, ctx *lib.Ctx, dt time.Time, forg, frepo map[s
 	}
 }
 
+// OpenDigger - the second event source.
+// An OpenDigger hour file has the GH Archive format and holds the public GitHub events OpenDigger OBSERVED in that
+// hour (GH Archive: the events created in its hour), far more of them than GH Archive delivers now. It is published
+// about an hour after the hour ends, sometimes days later. After its GH Archive hours every run reads OpenDigger
+// hours too and stores each event the database does not have yet: the result is the union of both archives. The
+// hours processed are recorded in their own table, so a run continues where OpenDigger ingestion left off, whatever
+// GH Archive hours it was asked for. Nothing here is fatal: an hour that is not published or cannot be read stays
+// unrecorded and is requested again by a later run.
+
+// odTable - the OpenDigger hours processed (what gha_parsed is for GH Archive)
+const odTable = "gha_parsed_opendigger"
+
+// odFlushEvents - events of one OpenDigger hour kept in memory before they are stored
+const odFlushEvents = 5000
+
+// outcome of one OpenDigger hour
+const (
+	odProcessed    = iota // read to its end and stored, the hour is recorded
+	odNotAvailable        // not published: HTTP 404
+	odNotFetched          // could not be read, the hour stays pending
+)
+
+// why an attempt did not read the hour
+const (
+	odNotPublished        = "not published"
+	odRequestNotCompleted = "request not completed"
+	odBrokenStream        = "broken stream"
+	odTimeLimit           = "time limit reached"
+)
+
+// odStats - counters of one OpenDigger hour (summed for the whole pass)
+type odStats struct {
+	jsons     int // JSON lines read
+	found     int // events of the project's repositories and actors
+	events    int // events stored (new to the database)
+	restored  int // not stored: the same activity is already there as a restored event
+	old       int // not stored: created too long before the hour of the file
+	broken    int // damaged chunks skipped
+	recovered int // events recovered from damaged lines
+}
+
+func (st *odStats) add(o odStats) {
+	st.jsons += o.jsons
+	st.found += o.found
+	st.events += o.events
+	st.restored += o.restored
+	st.old += o.old
+	st.broken += o.broken
+	st.recovered += o.recovered
+}
+
+// odResult - outcome of one OpenDigger hour; eids: the ids the stored events have in the database
+type odResult struct {
+	dt     time.Time
+	status int
+	st     odStats
+	eids   []int64
+}
+
+// odPostprocessScripts - the targeted postprocess scripts (lib.RunEventIDsPostprocess reads them)
+var odPostprocessScripts = []string{
+	"util_sql/postprocess_texts_ids.sql",
+	"util_sql/postprocess_labels_ids.sql",
+	"util_sql/postprocess_issues_prs_ids.sql",
+}
+
+// openDiggerFirstHour - the first hour OpenDigger has
+func openDiggerFirstHour() time.Time {
+	first, err := time.Parse(time.RFC3339, lib.OpenDiggerFirstHour)
+	lib.FatalOnError(err)
+	return first.UTC()
+}
+
+// openDiggerHours - the OpenDigger hours of one run, oldest first, and how many of them precede the requested range.
+// from, to: the requested hours (inclusive); first: the first hour OpenDigger has; marked: the hours already
+// processed (the oldest one is where OpenDigger ingestion started on this database); lookback: hours.
+//  1. catching up: the hours not processed yet between the place OpenDigger ingestion left off and the requested
+//     range: every hour after the newest processed one and the gaps below it that are at most lookback hours older
+//     (an hour OpenDigger never publishes is given up after that), never before the oldest processed hour;
+//  2. the requested range from the first OpenDigger hour on, processed before or not, like GH Archive hours.
+func openDiggerHours(from, to, first time.Time, marked []time.Time, lookback int) (hours []time.Time, nBefore int) {
+	// plain UTC values, so an hour prints the same whatever it was derived from
+	from, to, first = from.UTC(), to.UTC(), first.UTC()
+	start := from
+	if start.Before(first) {
+		start = first
+	}
+	if to.Before(start) {
+		return
+	}
+	if len(marked) > 0 {
+		done := make(map[int64]struct{}, len(marked))
+		minDt, maxDt := marked[0], marked[0]
+		for _, dt := range marked {
+			done[dt.Unix()] = struct{}{}
+			if dt.Before(minDt) {
+				minDt = dt
+			}
+			if dt.After(maxDt) {
+				maxDt = dt
+			}
+		}
+		low := maxDt.Add(-time.Duration(lookback) * time.Hour).UTC()
+		if oldest := minDt.Add(time.Hour).UTC(); oldest.After(low) {
+			low = oldest
+		}
+		if first.After(low) {
+			low = first
+		}
+		for dt := low; dt.Before(start); dt = dt.Add(time.Hour) {
+			if _, ok := done[dt.Unix()]; !ok {
+				hours = append(hours, dt)
+			}
+		}
+		nBefore = len(hours)
+	}
+	for dt := start; !dt.After(to); dt = dt.Add(time.Hour) {
+		hours = append(hours, dt)
+	}
+	return
+}
+
+// markOpenDiggerProcessed - record the OpenDigger hour as processed
+func markOpenDiggerProcessed(con *sql.DB, ctx *lib.Ctx, dt time.Time) {
+	lib.ExecSQLWithErr(
+		con,
+		ctx,
+		lib.InsertIgnore("into "+odTable+"(dt) values("+lib.NValue(1)+")"),
+		dt,
+	)
+}
+
+// openDiggerPlan - the hours of this run (see openDiggerHours). Creates the table of processed hours when it is
+// missing and, on the first run on a database, records the hour before this run's first OpenDigger hour as the place
+// where OpenDigger ingestion starts: later runs catch up from there even when none of this run's hours is published.
+func openDiggerPlan(con *sql.DB, ctx *lib.Ctx, from, to, first time.Time) (hours []time.Time, nBefore int, ok bool) {
+	if !lib.TableExists(con, ctx, odTable) {
+		_, err := lib.ExecSQL(con, ctx, "create table if not exists "+odTable+"(dt timestamp not null, primary key(dt))")
+		if err != nil && !lib.TableExists(con, ctx, odTable) {
+			lib.Printf("OpenDigger: table %s cannot be created, OpenDigger is not used in this run: %v\n", odTable, err)
+			return nil, 0, false
+		}
+	}
+	rows := lib.QuerySQLWithErr(con, ctx, "select dt from "+odTable+" order by dt")
+	defer func() { lib.FatalOnError(rows.Close()) }()
+	marked := []time.Time{}
+	var dt time.Time
+	for rows.Next() {
+		lib.FatalOnError(rows.Scan(&dt))
+		marked = append(marked, dt.UTC())
+	}
+	lib.FatalOnError(rows.Err())
+	if len(marked) == 0 {
+		start := from
+		if start.Before(first) {
+			start = first
+		}
+		baseline := start.Add(-time.Hour)
+		markOpenDiggerProcessed(con, ctx, baseline)
+		marked = append(marked, baseline)
+	}
+	hours, nBefore = openDiggerHours(from, to, first, marked, lib.OpenDiggerLookbackHours)
+	return hours, nBefore, true
+}
+
+// restoredTwin - is the activity of this native event already stored as a restored event: the artificial event of
+// a ghapi2db restore pass (lib.ArtificialTwinID) or, for a push, a push restored by get_repos that holds its head
+// commit. OpenDigger delivers an event an hour to days after it happened, the restore passes may have been faster.
+func restoredTwin(con *sql.DB, ctx *lib.Ctx, h *lib.Event) bool {
+	pl := &h.Payload
+	objectID := 0
+	switch h.Type {
+	case "PushEvent":
+		if pl.Head == nil || *pl.Head == "" {
+			return false
+		}
+		rows := lib.QuerySQLWithErr(con, ctx, "select 1 from gha_commits where sha = "+lib.NValue(1)+" and event_id < 0 limit 1", *pl.Head)
+		defer func() { lib.FatalOnError(rows.Close()) }()
+		found := rows.Next()
+		lib.FatalOnError(rows.Err())
+		return found
+	case "IssueCommentEvent", "PullRequestReviewCommentEvent", "CommitCommentEvent":
+		if pl.Comment != nil {
+			objectID = pl.Comment.ID
+		}
+	case "PullRequestReviewEvent":
+		if pl.Review != nil {
+			objectID = pl.Review.ID
+		}
+	case "ForkEvent":
+		if pl.Forkee != nil {
+			objectID = pl.Forkee.ID
+		}
+	case "ReleaseEvent":
+		if pl.Release != nil {
+			objectID = pl.Release.ID
+		}
+	case "IssuesEvent":
+		if pl.Issue != nil {
+			objectID = pl.Issue.ID
+		}
+	case "PullRequestEvent":
+		if pl.PullRequest != nil {
+			objectID = pl.PullRequest.ID
+		}
+	default:
+		return false
+	}
+	action := ""
+	if pl.Action != nil {
+		action = *pl.Action
+	}
+	twinID, timed, ok := lib.ArtificialTwinID(h.Type, action, int64(objectID))
+	if !ok {
+		return false
+	}
+	rows := lib.QuerySQLWithErr(con, ctx, "select created_at from gha_events where id = "+lib.NValue(1), twinID)
+	defer func() { lib.FatalOnError(rows.Close()) }()
+	var createdAt time.Time
+	found := false
+	for rows.Next() {
+		lib.FatalOnError(rows.Scan(&createdAt))
+		found = true
+	}
+	lib.FatalOnError(rows.Err())
+	if !found {
+		return false
+	}
+	return !timed || lib.ArtificialTwinTimeMatch(h.CreatedAt, createdAt)
+}
+
+// keepOpenDiggerEvent - the filtering half for one decoded OpenDigger event: an event of the project's repositories
+// and actors is kept for writing unless it was created too long before the hour of its file
+func keepOpenDiggerEvent(ctx *lib.Ctx, h *lib.Event, dt time.Time, forg, frepo map[string]struct{}, orgRE, repoRE *regexp.Regexp, kept *[]lib.Event, st *odStats) {
+	if !lib.RepoHit(ctx, h.Repo.Name, forg, frepo, orgRE, repoRE) || !lib.ActorHit(ctx, h.Actor.Login) {
+		return
+	}
+	st.found++
+	if h.CreatedAt.Before(dt.Add(-time.Duration(lib.OpenDiggerMaxAgeHours) * time.Hour)) {
+		st.old++
+		if ctx.Debug >= 1 {
+			lib.Printf("OpenDigger: '%v' event: %v created %s: too old, not stored\n", dt, h.ID, lib.ToYMDHMSDate(h.CreatedAt))
+		}
+		return
+	}
+	*kept = append(*kept, *h)
+}
+
+// parseOpenDiggerJSON - one OpenDigger line: like parseJSON, but the project's events are kept, not written
+func parseOpenDiggerJSON(ctx *lib.Ctx, idx int, jsonStr []byte, dt time.Time, forg, frepo map[string]struct{}, orgRE, repoRE *regexp.Regexp, kept *[]lib.Event, st *odStats) {
+	var (
+		h    lib.Event
+		hOld lib.EventOld
+	)
+	if lib.IsPlainLine(jsonStr) && decodeEvent(ctx, jsonStr, &h, &hOld) == nil {
+		keepOpenDiggerEvent(ctx, &h, dt, forg, frepo, orgRE, repoRE, kept, st)
+		return
+	}
+	broken := 0
+	for _, chunk := range lib.RecoverJSONChunks(jsonStr) {
+		h = lib.Event{}
+		err := decodeEvent(ctx, chunk.Bytes, &h, &hOld)
+		if err == nil && chunk.Broken {
+			err = errBrokenChunk
+		}
+		if err != nil {
+			broken++
+			st.broken++
+			logBrokenJSON(ctx, idx, 0, chunk.Bytes, dt, err, broken)
+			continue
+		}
+		st.recovered++
+		keepOpenDiggerEvent(ctx, &h, dt, forg, frepo, orgRE, repoRE, kept, st)
+	}
+}
+
+// odEventLocks - one event is written by one goroutine at a time: the writer checks that an event id does not
+// exist and then inserts it, so two OpenDigger hours read in parallel must not write the same event at once
+// (real files do not repeat an event; the run must not stop if they ever do)
+var odEventLocks [64]sync.Mutex
+
+// odEventLock - the lock of an event id
+func odEventLock(id string) *sync.Mutex {
+	n, _ := strconv.ParseUint(id, 10, 64)
+	return &odEventLocks[n%uint64(len(odEventLocks))]
+}
+
+// writeOpenDiggerEvents - store the kept events of an OpenDigger hour, in the order of the file: an event whose
+// activity is already stored as a restored event is skipped (restoredTwin), an event id the database already has
+// (GH Archive, the events feed, an earlier run) is skipped by the writer. The ids of the events stored are added
+// to eids (the stored id, see lib.NativeEventID).
+func writeOpenDiggerEvents(con *sql.DB, ctx *lib.Ctx, events []lib.Event, dt time.Time, shas map[string]string, st *odStats, eids *[]int64) {
+	for i := range events {
+		h := &events[i]
+		if restoredTwin(con, ctx, h) {
+			st.restored++
+			if ctx.Debug >= 1 {
+				lib.Printf("OpenDigger: '%v' event: %v: already restored, not stored\n", dt, h.ID)
+			}
+			continue
+		}
+		lock := odEventLock(h.ID)
+		lock.Lock()
+		written := lib.WriteToDB(con, ctx, h, shas)
+		lock.Unlock()
+		if written > 0 {
+			st.events++
+			if id, err := strconv.ParseInt(h.ID, 10, 64); err == nil {
+				*eids = append(*eids, lib.NativeEventID(id, h.Type, h.CreatedAt))
+			}
+		}
+		if ctx.Debug >= 1 {
+			lib.Printf("Processed: '%v' event: %v\n", dt, h.ID)
+		}
+	}
+}
+
+// openDiggerPostprocess - the derived tables (texts, labels, issue to pull request links) of the events the pass
+// stored. OpenDigger delivers events late and the regular postprocess of the structure tool links only issues and
+// pull requests with ids above the ones it linked before, so the stored events get the targeted postprocess, like
+// the events the ghapi2db events feed stores. Not fatal: without the scripts the pass only says so.
+func openDiggerPostprocess(ctx *lib.Ctx, eids []int64) {
+	if len(eids) == 0 {
+		return
+	}
+	dataPrefix := ctx.DataDir
+	if ctx.Local {
+		dataPrefix = "./"
+	}
+	for _, script := range odPostprocessScripts {
+		if _, err := lib.ReadFile(ctx, dataPrefix+script); err != nil {
+			lib.Printf("OpenDigger: targeted postprocess not run for %d event(s): %s is not available\n", len(eids), script)
+			return
+		}
+	}
+	sort.Slice(eids, func(i, j int) bool { return eids[i] < eids[j] })
+	lib.RunEventIDsPostprocess(ctx, eids)
+}
+
+// readOpenDiggerLine - the next line of the stream with its line end, buf is reused for lines longer than the reader's buffer
+func readOpenDiggerLine(br *bufio.Reader, buf []byte) (line, nbuf []byte, err error) {
+	buf = buf[:0]
+	for {
+		part, rerr := br.ReadSlice('\n')
+		if rerr == bufio.ErrBufferFull {
+			buf = append(buf, part...)
+			continue
+		}
+		if len(buf) > 0 {
+			buf = append(buf, part...)
+			return buf, buf, rerr
+		}
+		return part, buf, rerr
+	}
+}
+
+// openDiggerLimits - the time limits of an attempt at an OpenDigger hour: the answer has to start within the GH
+// Archive limit of that attempt, the whole file gets lib.OpenDiggerTimeoutFactor times as long (it is hundreds of
+// MB). Zero: no limit, like http.Client.Timeout.
+func openDiggerLimits(ctx *lib.Ctx, trial int) (start, whole time.Duration) {
+	start = time.Minute * time.Duration(trial*ctx.HTTPTimeout)
+	if start < 0 {
+		start = 0
+	}
+	return start, start * time.Duration(lib.OpenDiggerTimeoutFactor)
+}
+
+// fetchOpenDiggerHour - one attempt at an OpenDigger hour: the file is read as a stream (it is hundreds of MB, GBs
+// decompressed), only the project's events are kept and they are stored (store: writeOpenDiggerEvents) when the
+// stream ended cleanly (earlier only when odFlushEvents of them are waiting).
+// start, whole: the time limits (openDiggerLimits) for the start of the answer and for the whole file.
+// reason: "" = processed, odNotPublished, or why the attempt did not make it.
+func fetchOpenDiggerHour(ctx *lib.Ctx, fn string, start, whole time.Duration, dt time.Time, forg, frepo map[string]struct{}, orgRE, repoRE *regexp.Regexp, store func(events []lib.Event, st *odStats)) (st odStats, reason string, err error) {
+	reqCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	began := time.Now()
+	var timer *time.Timer
+	if start > 0 {
+		timer = time.AfterFunc(start, cancel)
+		defer timer.Stop()
+	}
+	request, err := http.NewRequestWithContext(reqCtx, http.MethodGet, fn, nil)
+	if err != nil {
+		return st, odRequestNotCompleted, err
+	}
+	response, err := http.DefaultClient.Do(request)
+	if err != nil {
+		return st, odRequestNotCompleted, err
+	}
+	defer func() { _ = response.Body.Close() }()
+	if timer != nil {
+		// the answer started in time: the file has the rest of its own limit
+		timer.Reset(whole - time.Since(began))
+	}
+	// notRead - why the stream ended early: the time limit or the stream itself
+	notRead := func() string {
+		if reqCtx.Err() != nil {
+			return odTimeLimit
+		}
+		return odBrokenStream
+	}
+	if response.StatusCode == http.StatusNotFound {
+		return st, odNotPublished, nil
+	}
+	if response.StatusCode != http.StatusOK {
+		return st, fmt.Sprintf("HTTP status %d", response.StatusCode), nil
+	}
+	reader, err := gzip.NewReader(response.Body)
+	if err != nil {
+		return st, notRead(), err
+	}
+	defer func() { _ = reader.Close() }()
+	br := bufio.NewReaderSize(reader, 1<<20)
+	kept := []lib.Event{}
+	var (
+		buf  []byte
+		line []byte
+		rerr error
+	)
+	for idx := 0; ; idx++ {
+		line, buf, rerr = readOpenDiggerLine(br, buf)
+		if rerr != nil && rerr != io.EOF {
+			// what was kept is not stored: the next attempt (or run) reads the hour again
+			return st, notRead(), rerr
+		}
+		if n := len(line); n > 0 && line[n-1] == '\n' {
+			line = line[:n-1]
+		}
+		if len(line) > 0 {
+			parseOpenDiggerJSON(ctx, idx, line, dt, forg, frepo, orgRE, repoRE, &kept, &st)
+			st.jsons++
+			if len(kept) >= odFlushEvents {
+				store(kept, &st)
+				kept = kept[:0]
+			}
+		}
+		if rerr == io.EOF {
+			break
+		}
+	}
+	store(kept, &st)
+	return st, "", nil
+}
+
+// getOpenDiggerJSON - one OpenDigger hour, the work of a single goroutine like getGHAJSON: fetch it (with the GH
+// Archive retry settings), store the project's events the database lacks and record the hour. An hour that is not
+// published or cannot be read is not recorded and never stops the run.
+func getOpenDiggerJSON(ch chan odResult, ctx *lib.Ctx, dt time.Time, forg, frepo map[string]struct{}, orgRE, repoRE *regexp.Regexp, shas map[string]string) odResult {
+	res := odResult{dt: dt, status: odNotFetched}
+
+	// Connect to Postgres DB
+	con := lib.PgConn(ctx)
+	defer func() { lib.FatalOnError(con.Close()) }()
+
+	odURL := ctx.OpenDiggerURL
+	if odURL == "" {
+		odURL = lib.OpenDiggerURL
+	}
+	fn := fmt.Sprintf("%s%s.json.gz", odURL, lib.ToGHADate(dt))
+	// what an attempt stored before it broke stays stored: its ids count too
+	store := func(events []lib.Event, st *odStats) {
+		writeOpenDiggerEvents(con, ctx, events, dt, shas, st, &res.eids)
+	}
+	for trial := 1; ; trial++ {
+		start, whole := openDiggerLimits(ctx, trial)
+		st, reason, err := fetchOpenDiggerHour(ctx, fn, start, whole, dt, forg, frepo, orgRE, repoRE, store)
+		if reason == "" {
+			markOpenDiggerProcessed(con, ctx, dt)
+			lib.Printf(
+				"OpenDigger parsed: %s: %d JSONs, found %d matching, events %d, already restored %d, too old %d\n",
+				fn, st.jsons, st.found, st.events, st.restored, st.old,
+			)
+			if st.broken > 0 || st.recovered > 0 {
+				lib.Printf(
+					"Recovered %s: %d broken JSON chunk(s) skipped, %d event(s) recovered\n",
+					fn, st.broken, st.recovered,
+				)
+			}
+			res.status, res.st = odProcessed, st
+			break
+		}
+		if reason == odNotPublished {
+			if ctx.Debug > 0 {
+				lib.Printf("OpenDigger: %s: %s\n", fn, reason)
+			}
+			res.status = odNotAvailable
+			break
+		}
+		lib.Printf("OpenDigger: %s: attempt %d of %d: %s\n", fn, trial, ctx.HTTPRetry, reason)
+		if ctx.Debug > 0 && err != nil {
+			lib.Printf("OpenDigger: %s: attempt %d: %v\n", fn, trial, err)
+		}
+		if trial >= ctx.HTTPRetry {
+			lib.Printf("OpenDigger: %s: not fetched, the hour stays pending\n", fn)
+			break
+		}
+		time.Sleep(time.Duration((1+rand.Intn(20))*trial) * time.Second)
+	}
+	if ch != nil {
+		ch <- res
+	}
+	return res
+}
+
+// openDigger - the OpenDigger pass of a run, after its GH Archive hours: the hours to check (openDiggerPlan), one
+// goroutine per hour like the GH Archive loop, and the summary
+func openDigger(ctx *lib.Ctx, dFrom, dTo time.Time, forg, frepo map[string]struct{}, orgRE, repoRE *regexp.Regexp, shas map[string]string) {
+	con := lib.PgConn(ctx)
+	hours, nBefore, ok := openDiggerPlan(con, ctx, dFrom, dTo, openDiggerFirstHour())
+	lib.FatalOnError(con.Close())
+	if !ok || len(hours) == 0 {
+		return
+	}
+	lib.Printf(
+		"OpenDigger: %d hour(s) to check: %s - %s, %d before the requested range\n",
+		len(hours), lib.ToYMDHDate(hours[0]), lib.ToYMDHDate(hours[len(hours)-1]), nBefore,
+	)
+	var (
+		total  odStats
+		counts [3]int
+		eids   []int64
+	)
+	collect := func(res odResult) {
+		counts[res.status]++
+		total.add(res.st)
+		eids = append(eids, res.eids...)
+	}
+	thrN := lib.GetThreadsNum(ctx)
+	if thrN > 1 {
+		ch := make(chan odResult)
+		nThreads := 0
+		prc := 0
+		for _, dt := range hours {
+			go getOpenDiggerJSON(ch, ctx, dt, forg, frepo, orgRE, repoRE, shas)
+			nThreads++
+			for nThreads >= thrN {
+				collect(<-ch)
+				nThreads--
+				prc++
+				if prc%10 == 0 {
+					thrN = lib.GetThreadsNum(ctx)
+				}
+			}
+		}
+		for nThreads > 0 {
+			collect(<-ch)
+			nThreads--
+		}
+	} else {
+		for _, dt := range hours {
+			collect(getOpenDiggerJSON(nil, ctx, dt, forg, frepo, orgRE, repoRE, shas))
+		}
+	}
+	lib.Printf(
+		"OpenDigger: %d hour(s) processed, %d not available, %d not fetched; %d JSONs, found %d matching, events %d, already restored %d, too old %d\n",
+		counts[odProcessed], counts[odNotAvailable], counts[odNotFetched],
+		total.jsons, total.found, total.events, total.restored, total.old,
+	)
+	openDiggerPostprocess(ctx, eids)
+}
+
 func getMemUsage() string {
 	var m runtime.MemStats
 	runtime.ReadMemStats(&m)
@@ -843,6 +1408,14 @@ func gha2db(args []string) {
 			getGHAJSON(nil, &ctx, dt, org, repo, orgRE, repoRE, shaMap, skipDates)
 			dt = dt.Add(time.Hour)
 			maybeGC()
+		}
+	}
+	// OpenDigger hours: the second event source, the database gets the union of both archives (see openDigger)
+	if !ctx.SkipOpenDigger && ctx.DBOut && !ctx.OldFormat {
+		dateToFunc()
+		if !dTo.Before(openDiggerFirstHour()) {
+			openDigger(&ctx, dFrom, dTo, org, repo, orgRE, repoRE, shaMap)
+			currNow = time.Now()
 		}
 	}
 	// Finished

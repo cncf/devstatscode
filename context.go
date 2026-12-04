@@ -63,6 +63,8 @@ type Ctx struct {
 	GitHubOAuth              string                       // From GHA2DB_GITHUB_OAUTH ghapi2db tool, if not set reads from /etc/github/oauth file, set to "-" to force public access.
 	GitHubAPIURL             string                       // From GHA2DB_GITHUB_API_URL ghapi2db/sync_issues tools, override GitHub API base URL (GitHub Enterprise / testing), default "" = https://api.github.com/
 	GHArchiveURL             string                       // From GHA2DB_GHARCHIVE_URL gha2db tool, override GH Archive base URL (mirrors / testing), default "" = http://data.gharchive.org/
+	OpenDiggerURL            string                       // From GHA2DB_OPENDIGGER_URL gha2db tool, override the OpenDigger archive base URL (the second event source, hours since 2026-09-06; mirrors / testing), default "" = https://gharchive.open-digger.net/
+	SkipOpenDigger           bool                         // From GHA2DB_SKIP_OPENDIGGER, gha2db tool, if set then only GH Archive is used (no OpenDigger hour is requested), default false
 	ClearDBPeriod            string                       // From GHA2DB_MAXLOGAGE gha2db_sync tool, maximum age of devstats.gha_logs entries, default "1 week"
 	ClearAffsLockPeriod      string                       // From GHA2DB_MAX_AFFS_LOCK_AGE devstats tool, maximum age of devstats.gha_metrics "affs_lock" age, default "16 hours"
 	ClearGiantLockPeriod     string                       // From GHA2DB_MAX_GIANT_LOCK_AGE devstats tool, maximum age of devstats.gha_metrics "giant_lock" age, default "40 hours"
@@ -562,6 +564,13 @@ func (ctx *Ctx) Init() {
 	if ctx.GHArchiveURL != "" && !strings.HasSuffix(ctx.GHArchiveURL, "/") {
 		ctx.GHArchiveURL += "/"
 	}
+
+	// OpenDigger archive (the second gha2db event source): base URL override and the switch that turns it off
+	ctx.OpenDiggerURL = os.Getenv("GHA2DB_OPENDIGGER_URL")
+	if ctx.OpenDiggerURL != "" && !strings.HasSuffix(ctx.OpenDiggerURL, "/") {
+		ctx.OpenDiggerURL += "/"
+	}
+	ctx.SkipOpenDigger = os.Getenv("GHA2DB_SKIP_OPENDIGGER") != ""
 
 	// Max DB logs age
 	ctx.ClearDBPeriod = os.Getenv("GHA2DB_MAXLOGAGE")
@@ -1081,6 +1090,8 @@ func (ctx *Ctx) CopyContext() *Ctx {
 		GitHubOAuth:              ctx.GitHubOAuth,
 		GitHubAPIURL:             ctx.GitHubAPIURL,
 		GHArchiveURL:             ctx.GHArchiveURL,
+		OpenDiggerURL:            ctx.OpenDiggerURL,
+		SkipOpenDigger:           ctx.SkipOpenDigger,
 		ClearDBPeriod:            ctx.ClearDBPeriod,
 		ClearAffsLockPeriod:      ctx.ClearAffsLockPeriod,
 		ClearGiantLockPeriod:     ctx.ClearGiantLockPeriod,

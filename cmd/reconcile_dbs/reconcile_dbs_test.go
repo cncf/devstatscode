@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	lib "github.com/cncf/devstatscode"
 	"github.com/lib/pq"
@@ -333,5 +334,111 @@ func TestSharedDBSources(t *testing.T) {
 	}
 	if got := sharedDBSources(&ctx, projects, "otherprj"); !reflect.DeepEqual(got, []string{"other"}) {
 		t.Errorf("sharedDBSources(otherprj) = %v, expected [other]", got)
+	}
+}
+
+// A missing native event and the restored twin to look for in the target
+func TestTwinCandidates(t *testing.T) {
+	at := time.Date(2026, 12, 3, 12, 30, 0, 0, time.UTC)
+	const (
+		commentID = 11
+		reviewID  = 12
+		forkeeID  = 13
+		releaseID = 14
+		issueID   = 15
+		prID      = 16
+	)
+	sha := "0123456789abcdef0123456789abcdef01234567"
+	var testCases = []struct {
+		eType      string
+		action     string
+		head       string
+		hasCommits bool
+		ok         bool
+		twinID     int64
+		timed      bool
+		wantHead   string
+	}{
+		{"IssueCommentEvent", "created", "", false, true, lib.ArtificialCommentIDBase + commentID, false, ""},
+		{"PullRequestReviewCommentEvent", "created", "", false, true, lib.ArtificialReviewCommentIDBase + commentID, false, ""},
+		{"CommitCommentEvent", "created", "", false, true, lib.ArtificialCommitCommentIDBase + commentID, false, ""},
+		{"PullRequestReviewEvent", "created", "", false, true, lib.ArtificialReviewIDBase + reviewID, false, ""},
+		{"PullRequestReviewEvent", "dismissed", "", false, false, 0, false, ""},
+		{"ForkEvent", "forked", "", false, true, lib.ArtificialForkIDBase + forkeeID, false, ""},
+		{"ReleaseEvent", "published", "", false, true, lib.ArtificialReleaseIDBase + releaseID, false, ""},
+		{"IssuesEvent", "opened", "", false, true, lib.ArtificialIssueIDBase + 2*issueID, false, ""},
+		{"IssuesEvent", "closed", "", false, true, lib.ArtificialIssueIDBase + 2*issueID + 1, true, ""},
+		{"IssuesEvent", "reopened", "", false, false, 0, false, ""},
+		{"PullRequestEvent", "opened", "", false, true, lib.ArtificialPRIDBase + 2*prID, false, ""},
+		{"PullRequestEvent", "merged", "", false, true, lib.ArtificialPRIDBase + 2*prID + 1, true, ""},
+		{"PullRequestEvent", "closed", "", false, true, lib.ArtificialPRIDBase + 2*prID + 1, true, ""},
+		{"PullRequestEvent", "labeled", "", false, false, 0, false, ""},
+		// pushes: only without commits and with a head commit
+		{"PushEvent", "", sha, false, true, 0, false, sha},
+		{"PushEvent", "", sha, true, false, 0, false, ""},
+		{"PushEvent", "", "", false, false, 0, false, ""},
+		{"WatchEvent", "started", "", false, false, 0, false, ""},
+		{"CreateEvent", "", sha, false, false, 0, false, ""},
+	}
+	for index, test := range testCases {
+		c, ok := newTwinCandidate(77, test.eType, test.action, at, commentID, reviewID, forkeeID, releaseID, issueID, prID, test.head, test.hasCommits)
+		if ok != test.ok {
+			t.Errorf("test number %d (%s %s): expected ok %v, got %v", index+1, test.eType, test.action, test.ok, ok)
+			continue
+		}
+		if !ok {
+			continue
+		}
+		if c.id != 77 || !c.createdAt.Equal(at) || c.twinID != test.twinID || c.timed != test.timed || c.head != test.wantHead {
+			t.Errorf("test number %d (%s %s): got %+v", index+1, test.eType, test.action, c)
+		}
+	}
+	// no object id: no twin
+	if _, ok := newTwinCandidate(77, "IssueCommentEvent", "created", at, 0, reviewID, forkeeID, releaseID, issueID, prID, "", false); ok {
+		t.Errorf("a comment event without a comment id has no twin")
+	}
+
+	// the decision in the target
+	twins := map[int64]time.Time{
+		lib.ArtificialCommentIDBase + commentID:   at.Add(-time.Hour),
+		lib.ArtificialIssueIDBase + 2*issueID + 1: at.Add(8 * time.Second),
+		lib.ArtificialPRIDBase + 2*prID + 1:       at.Add(time.Hour),
+	}
+	heads := map[string]struct{}{sha: {}}
+	var decisions = []struct {
+		eType    string
+		action   string
+		head     string
+		restored bool
+	}{
+		{"IssueCommentEvent", "created", "", true},        // untimed: any time
+		{"PullRequestReviewEvent", "created", "", false},  // the target has no such artificial event
+		{"IssuesEvent", "closed", "", true},               // the same closure (8 s apart)
+		{"PullRequestEvent", "merged", "", false},         // another closure (an hour apart)
+		{"PushEvent", "", sha, true},                      // head commit under a restored push
+		{"PushEvent", "", strings.Repeat("f", 40), false}, // head commit not restored
+	}
+	for index, test := range decisions {
+		c, ok := newTwinCandidate(77, test.eType, test.action, at, commentID, reviewID, forkeeID, releaseID, issueID, prID, test.head, false)
+		if !ok {
+			t.Errorf("decision number %d (%s %s): not a candidate", index+1, test.eType, test.action)
+			continue
+		}
+		if got := c.restoredInTarget(twins, heads); got != test.restored {
+			t.Errorf("decision number %d (%s %s): expected %v, got %v", index+1, test.eType, test.action, test.restored, got)
+		}
+	}
+
+	got := twinCandidatesSQL([]int64{1, 2})
+	expected := "select e.id, e.type, e.created_at, coalesce(p.action, ''), coalesce(p.comment_id, 0), " +
+		"coalesce((select min(r.id) from gha_reviews r where r.event_id = e.id), 0), coalesce(p.forkee_id, 0), " +
+		"coalesce(p.release_id, 0), coalesce(p.issue_id, 0), coalesce(p.pull_request_id, 0), coalesce(p.head, ''), " +
+		"exists(select 1 from gha_commits c where c.event_id = e.id) " +
+		"from gha_events e left join gha_payloads p on p.event_id = e.id " +
+		"where e.id = any('{1,2}'::bigint[]) and e.type in ('IssueCommentEvent', 'PullRequestReviewCommentEvent', " +
+		"'CommitCommentEvent', 'PullRequestReviewEvent', 'ForkEvent', 'ReleaseEvent', 'IssuesEvent', " +
+		"'PullRequestEvent', 'PushEvent') order by e.id"
+	if got != expected {
+		t.Errorf("twinCandidatesSQL = %s, expected %s", got, expected)
 	}
 }

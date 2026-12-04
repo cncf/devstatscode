@@ -41,6 +41,10 @@ package main
 //
 // Copy rules (per batch of missing events, one transaction on the target):
 //   - a synthetic orphan push whose commits already exist in the target (under any event) is skipped,
+//   - a native event whose activity the target already holds as a restored event is skipped: the artificial event
+//     a ghapi2db restore pass wrote for the same comment, review, fork, release or issue/pull request opening or
+//     closing (lib.ArtificialTwinID), or, for a push that has no commits in the source, a push restored by
+//     get_repos that holds its head commit - copying it would count the same activity twice,
 //   - `gha_events` and all event scoped tables are copied with `insert ... on conflict do nothing`,
 //     the referenced `gha_repos` (id, name, org_id, org_login - the repo groups come from the
 //     `structure` postprocess), `gha_orgs`, `gha_labels` and (only without a shared affiliations DB)
@@ -136,6 +140,7 @@ type sourceStats struct {
 	artificial  int
 	filtered    int
 	skipped     int
+	restored    int
 	inserted    int
 	taken       int
 	takenFrom   int
@@ -641,6 +646,137 @@ func orphanEventsToSkip(ctx *lib.Ctx, src, tgt *sql.DB, orphans []int64) map[int
 	return skip
 }
 
+// twinTypes - native event types a restore pass can have stored the same activity for (see twinCandidate)
+const twinTypes = "'IssueCommentEvent', 'PullRequestReviewCommentEvent', 'CommitCommentEvent', 'PullRequestReviewEvent', " +
+	"'ForkEvent', 'ReleaseEvent', 'IssuesEvent', 'PullRequestEvent', 'PushEvent'"
+
+// twinCandidate - a missing native event and what identifies its restored twin in the target
+type twinCandidate struct {
+	id        int64
+	createdAt time.Time
+	twinID    int64  // the artificial event a ghapi2db restore pass stores this activity under (0 for a push)
+	timed     bool   // closings: the twin's time must match too (lib.ArtificialTwinTimeMatch)
+	head      string // a push without commits: its head commit
+}
+
+// newTwinCandidate - what to look for in the target for one missing native event of the source (its type, payload
+// action and object ids, for a push its head commit and whether it has commits); ok false: no restore pass stores
+// a twin for such an event. A push with commits is not a candidate: it is copied and its commits take over the
+// rows of the restored pushes (takeOver).
+func newTwinCandidate(id int64, eType, action string, createdAt time.Time, commentID, reviewID, forkeeID, releaseID, issueID, prID int64, head string, hasCommits bool) (c twinCandidate, ok bool) {
+	c.id, c.createdAt = id, createdAt
+	objectID := int64(0)
+	switch eType {
+	case "PushEvent":
+		if hasCommits || head == "" {
+			return c, false
+		}
+		c.head = head
+		return c, true
+	case "IssueCommentEvent", "PullRequestReviewCommentEvent", "CommitCommentEvent":
+		objectID = commentID
+	case "PullRequestReviewEvent":
+		objectID = reviewID
+	case "ForkEvent":
+		objectID = forkeeID
+	case "ReleaseEvent":
+		objectID = releaseID
+	case "IssuesEvent":
+		objectID = issueID
+	case "PullRequestEvent":
+		objectID = prID
+	}
+	c.twinID, c.timed, ok = lib.ArtificialTwinID(eType, action, objectID)
+	return c, ok
+}
+
+// restoredInTarget - does the target hold the restored twin of the candidate; twins: creation times of the
+// candidates' artificial events found in the target, heads: the candidates' head commits the target has under
+// restored (negative id) pushes
+func (c *twinCandidate) restoredInTarget(twins map[int64]time.Time, heads map[string]struct{}) bool {
+	if c.twinID == 0 {
+		_, ok := heads[c.head]
+		return ok
+	}
+	createdAt, ok := twins[c.twinID]
+	if !ok {
+		return false
+	}
+	return !c.timed || lib.ArtificialTwinTimeMatch(c.createdAt, createdAt)
+}
+
+// twinCandidatesSQL - the source rows newTwinCandidate needs for a chunk of missing native events
+func twinCandidatesSQL(chunk []int64) string {
+	return "select e.id, e.type, e.created_at, coalesce(p.action, ''), coalesce(p.comment_id, 0), " +
+		"coalesce((select min(r.id) from gha_reviews r where r.event_id = e.id), 0), coalesce(p.forkee_id, 0), " +
+		"coalesce(p.release_id, 0), coalesce(p.issue_id, 0), coalesce(p.pull_request_id, 0), coalesce(p.head, ''), " +
+		"exists(select 1 from gha_commits c where c.event_id = e.id) " +
+		"from gha_events e left join gha_payloads p on p.event_id = e.id " +
+		"where e.id = any(" + int64ArrayLiteral(chunk) + ") and e.type in (" + twinTypes + ") order by e.id"
+}
+
+// restoredEventsToSkip - native events (from the given missing ones) whose activity the target already holds as a
+// restored event (see twinCandidate) - copying them would count that activity twice
+func restoredEventsToSkip(ctx *lib.Ctx, src, tgt *sql.DB, native []int64) map[int64]struct{} {
+	skip := make(map[int64]struct{})
+	for _, chunk := range chunkInt64(native, idBatch) {
+		rows := lib.QuerySQLWithErr(src, ctx, twinCandidatesSQL(chunk))
+		cands := []twinCandidate{}
+		twinIDs := []int64{}
+		heads := []string{}
+		for rows.Next() {
+			var (
+				id, commentID, reviewID, forkeeID, releaseID, issueID, prID int64
+				eType, action, head                                         string
+				createdAt                                                   time.Time
+				hasCommits                                                  bool
+			)
+			lib.FatalOnError(rows.Scan(&id, &eType, &createdAt, &action, &commentID, &reviewID, &forkeeID, &releaseID, &issueID, &prID, &head, &hasCommits))
+			c, ok := newTwinCandidate(id, eType, action, createdAt, commentID, reviewID, forkeeID, releaseID, issueID, prID, head, hasCommits)
+			if !ok {
+				continue
+			}
+			cands = append(cands, c)
+			if c.twinID != 0 {
+				twinIDs = append(twinIDs, c.twinID)
+			} else {
+				heads = append(heads, c.head)
+			}
+		}
+		lib.FatalOnError(rows.Err())
+		lib.FatalOnError(rows.Close())
+		if len(cands) == 0 {
+			continue
+		}
+		twins := make(map[int64]time.Time)
+		if len(twinIDs) > 0 {
+			trows := lib.QuerySQLWithErr(tgt, ctx, "select id, created_at from gha_events where id = any("+int64ArrayLiteral(twinIDs)+") order by id")
+			for trows.Next() {
+				var (
+					id        int64
+					createdAt time.Time
+				)
+				lib.FatalOnError(trows.Scan(&id, &createdAt))
+				twins[id] = createdAt
+			}
+			lib.FatalOnError(trows.Err())
+			lib.FatalOnError(trows.Close())
+		}
+		restoredHeads := make(map[string]struct{})
+		if len(heads) > 0 {
+			for _, sha := range queryStrings(tgt, ctx, "select distinct sha from gha_commits where event_id < 0 and sha = any("+textArrayLiteral(heads)+")") {
+				restoredHeads[sha] = struct{}{}
+			}
+		}
+		for i := range cands {
+			if cands[i].restoredInTarget(twins, restoredHeads) {
+				skip[cands[i].id] = struct{}{}
+			}
+		}
+	}
+	return skip
+}
+
 // eventsToFilterOut - the given source events the target project would not ingest itself: their repository
 // name (`dup_repo_name`) or actor (`dup_actor_login`) fails the project's gha2db rules (lib.RepoHit, lib.ActorHit)
 func eventsToFilterOut(ctx *lib.Ctx, src *sql.DB, filter *lib.ProjectFilter, ids []int64) map[int64]struct{} {
@@ -962,6 +1098,31 @@ func reconcileSource(ctx *lib.Ctx, cfg *config, tgt, src *sql.DB, target, source
 		}
 		missing = toCopy
 		lib.Printf("%s: skipped %d orphan event(s) whose commits are already present\n", prefix, stats.skipped)
+	}
+	if len(missing) == 0 {
+		return stats
+	}
+
+	// Native events whose activity the target already holds as a restored event are not copied
+	natives := []int64{}
+	for _, id := range missing {
+		if classOf(id) == "native" {
+			natives = append(natives, id)
+		}
+	}
+	restored := restoredEventsToSkip(ctx, src, tgt, natives)
+	if len(restored) > 0 {
+		toCopy := make([]int64, 0, len(missing))
+		for _, id := range missing {
+			if _, ok := restored[id]; ok {
+				stats.restored++
+				stats.native--
+				continue
+			}
+			toCopy = append(toCopy, id)
+		}
+		missing = toCopy
+		lib.Printf("%s: skipped %d native event(s) already restored in the target\n", prefix, stats.restored)
 	}
 	if len(missing) == 0 {
 		return stats

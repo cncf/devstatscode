@@ -12,7 +12,12 @@
 use chrono::{DateTime, TimeZone, Utc};
 use std::sync::OnceLock;
 
-use crate::consts::{ARTIFICIAL_ID_BASE, NATIVE_ID_BAND_BASE};
+use crate::consts::{
+    ARTIFICIAL_COMMENT_ID_BASE, ARTIFICIAL_COMMIT_COMMENT_ID_BASE, ARTIFICIAL_FORK_ID_BASE,
+    ARTIFICIAL_ID_BASE, ARTIFICIAL_ISSUE_ID_BASE, ARTIFICIAL_PR_ID_BASE,
+    ARTIFICIAL_RELEASE_ID_BASE, ARTIFICIAL_REVIEW_COMMENT_ID_BASE, ARTIFICIAL_REVIEW_ID_BASE,
+    ARTIFICIAL_TWIN_TOLERANCE, MERGED, NATIVE_ID_BAND_BASE, SYNC_EVENT_ID_THRESHOLD,
+};
 
 /// Go `NativeIDBandRule`: one generation of GitHub event id sequences — native events
 /// created at/after `since` get the band of their type (`bands`) or `default_band`.
@@ -104,6 +109,65 @@ pub fn split_native_event_id(id: i64) -> (i64, i64) {
         return (0, id);
     }
     (id / NATIVE_ID_BAND_BASE, id % NATIVE_ID_BAND_BASE)
+}
+
+/// Go `ArtificialTwinID`: id of the artificial event the ghapi2db restore passes store for
+/// the activity that a native event of the given type and payload action describes. The
+/// passes restore what the archives did not deliver yet from the GitHub API under
+/// deterministic ids (class base + object id, see `consts.rs`). When that artificial event
+/// exists, a native event of the same activity that arrives later (a late archive hour, a
+/// peer database) must not be stored as well: the same comment, review, fork, release,
+/// opening or closing would be counted twice.
+///
+/// `object_id` is the id of the payload object the event is about: the comment
+/// (`IssueCommentEvent`, `PullRequestReviewCommentEvent`, `CommitCommentEvent`), the review
+/// (`PullRequestReviewEvent`), the forkee (`ForkEvent`), the release (`ReleaseEvent`), the
+/// issue (`IssuesEvent`) or the pull request (`PullRequestEvent`).
+///
+/// Returns `(twin id, timed)`. `timed`: the artificial `closed` event carries the object's
+/// closing time and an object can be closed more than once, so the native event is its twin
+/// only when both times differ by at most [`ARTIFICIAL_TWIN_TOLERANCE`] seconds
+/// ([`artificial_twin_time_match`]). `None` when no restore pass creates a twin for such an
+/// event (other types and actions, no object id).
+pub fn artificial_twin_id(e_type: &str, action: &str, object_id: i64) -> Option<(i64, bool)> {
+    if object_id <= 0 || object_id >= SYNC_EVENT_ID_THRESHOLD {
+        return None;
+    }
+    let created = action.is_empty() || action == "created";
+    let plain = |base: i64| (base + object_id, false);
+    let lifecycle = |base: i64, closed: bool| (base + 2 * object_id + i64::from(closed), closed);
+    let (twin_id, timed) = match e_type {
+        "IssueCommentEvent" if created => plain(ARTIFICIAL_COMMENT_ID_BASE),
+        "PullRequestReviewCommentEvent" if created => plain(ARTIFICIAL_REVIEW_COMMENT_ID_BASE),
+        "CommitCommentEvent" if created => plain(ARTIFICIAL_COMMIT_COMMENT_ID_BASE),
+        "PullRequestReviewEvent" if created => plain(ARTIFICIAL_REVIEW_ID_BASE),
+        "ForkEvent" => plain(ARTIFICIAL_FORK_ID_BASE),
+        "ReleaseEvent" if action.is_empty() || action == "published" => {
+            plain(ARTIFICIAL_RELEASE_ID_BASE)
+        }
+        "IssuesEvent" if action == "opened" => lifecycle(ARTIFICIAL_ISSUE_ID_BASE, false),
+        "IssuesEvent" if action == "closed" => lifecycle(ARTIFICIAL_ISSUE_ID_BASE, true),
+        "PullRequestEvent" if action == "opened" => lifecycle(ARTIFICIAL_PR_ID_BASE, false),
+        "PullRequestEvent" if action == "closed" || action == MERGED => {
+            lifecycle(ARTIFICIAL_PR_ID_BASE, true)
+        }
+        _ => return None,
+    };
+    if twin_id <= 0 || twin_id >= SYNC_EVENT_ID_THRESHOLD {
+        return None;
+    }
+    Some((twin_id, timed))
+}
+
+/// Go `ArtificialTwinTimeMatch`: do a native event and its timed artificial twin (see
+/// [`artificial_twin_id`]) describe the same closure — their times differ by at most
+/// [`ARTIFICIAL_TWIN_TOLERANCE`] seconds.
+pub fn artificial_twin_time_match<A: TimeZone, B: TimeZone>(
+    native: DateTime<A>,
+    artificial: DateTime<B>,
+) -> bool {
+    native.signed_duration_since(artificial).abs()
+        <= chrono::Duration::seconds(ARTIFICIAL_TWIN_TOLERANCE)
 }
 
 #[cfg(test)]
@@ -362,5 +426,228 @@ mod tests {
                 "{t}: {id} outside the native class"
             );
         }
+    }
+    /// The artificial twin of a native event: the id a ghapi2db restore pass stores the
+    /// same activity under (the cases of Go `TestArtificialTwinID`).
+    #[test]
+    fn artificial_twin_ids() {
+        const BASE: i64 = 281_474_976_710_656;
+        // (type, action, object id, expected (twin id, timed))
+        type Case = (&'static str, &'static str, i64, Option<(i64, bool)>);
+        let cases: Vec<Case> = vec![
+            // comments: class base + comment id, only the creation
+            (
+                "IssueCommentEvent",
+                "created",
+                7_376_117_492,
+                Some((BASE + 4_000_000_000_000 + 7_376_117_492, false)),
+            ),
+            (
+                "IssueCommentEvent",
+                "",
+                5,
+                Some((BASE + 4_000_000_000_000 + 5, false)),
+            ),
+            ("IssueCommentEvent", "edited", 5, None),
+            ("IssueCommentEvent", "deleted", 5, None),
+            (
+                "PullRequestReviewCommentEvent",
+                "created",
+                3_500_000_001,
+                Some((BASE + 8_000_000_000_000 + 3_500_000_001, false)),
+            ),
+            (
+                "PullRequestReviewCommentEvent",
+                "edited",
+                3_500_000_001,
+                None,
+            ),
+            (
+                "CommitCommentEvent",
+                "created",
+                170_000_001,
+                Some((BASE + 12_000_000_000_000 + 170_000_001, false)),
+            ),
+            (
+                "CommitCommentEvent",
+                "",
+                170_000_001,
+                Some((BASE + 12_000_000_000_000 + 170_000_001, false)),
+            ),
+            // reviews: only the submission, an update or a dismissal of the same review is another activity
+            (
+                "PullRequestReviewEvent",
+                "created",
+                4_400_000_001,
+                Some((BASE + 16_000_000_000_000 + 4_400_000_001, false)),
+            ),
+            ("PullRequestReviewEvent", "updated", 4_400_000_001, None),
+            ("PullRequestReviewEvent", "dismissed", 4_400_000_001, None),
+            // forks (any action) and releases (published)
+            (
+                "ForkEvent",
+                "forked",
+                1_100_000_001,
+                Some((BASE + 20_000_000_000_000 + 1_100_000_001, false)),
+            ),
+            (
+                "ForkEvent",
+                "",
+                1_100_000_001,
+                Some((BASE + 20_000_000_000_000 + 1_100_000_001, false)),
+            ),
+            (
+                "ReleaseEvent",
+                "published",
+                250_000_001,
+                Some((BASE + 24_000_000_000_000 + 250_000_001, false)),
+            ),
+            (
+                "ReleaseEvent",
+                "",
+                250_000_001,
+                Some((BASE + 24_000_000_000_000 + 250_000_001, false)),
+            ),
+            ("ReleaseEvent", "created", 250_000_001, None),
+            // issues and pull requests: 2*id (opened), 2*id + 1 (closed, timed); a merge is a closing
+            (
+                "IssuesEvent",
+                "opened",
+                3_600_000_001,
+                Some((BASE + 28_000_000_000_000 + 7_200_000_002, false)),
+            ),
+            (
+                "IssuesEvent",
+                "closed",
+                3_600_000_001,
+                Some((BASE + 28_000_000_000_000 + 7_200_000_003, true)),
+            ),
+            ("IssuesEvent", "reopened", 3_600_000_001, None),
+            ("IssuesEvent", "labeled", 3_600_000_001, None),
+            ("IssuesEvent", "", 3_600_000_001, None),
+            (
+                "PullRequestEvent",
+                "opened",
+                2_900_000_001,
+                Some((BASE + 32_000_000_000_000 + 5_800_000_002, false)),
+            ),
+            (
+                "PullRequestEvent",
+                "closed",
+                2_900_000_001,
+                Some((BASE + 32_000_000_000_000 + 5_800_000_003, true)),
+            ),
+            (
+                "PullRequestEvent",
+                "merged",
+                2_900_000_001,
+                Some((BASE + 32_000_000_000_000 + 5_800_000_003, true)),
+            ),
+            ("PullRequestEvent", "reopened", 2_900_000_001, None),
+            ("PullRequestEvent", "synchronize", 2_900_000_001, None),
+            ("PullRequestEvent", "", 2_900_000_001, None),
+            // no restore pass creates a twin for these
+            ("PushEvent", "", 1, None),
+            ("WatchEvent", "started", 1, None),
+            ("CreateEvent", "", 1, None),
+            ("DeleteEvent", "", 1, None),
+            ("MemberEvent", "added", 1, None),
+            ("GollumEvent", "", 1, None),
+            ("PublicEvent", "", 1, None),
+            ("DiscussionEvent", "created", 1, None),
+            ("", "created", 1, None),
+            // no object id
+            ("IssueCommentEvent", "created", 0, None),
+            ("IssuesEvent", "opened", -1, None),
+            // an id that would reach the sync events range is never restored
+            ("PullRequestEvent", "opened", 8_212_511_644_672, None),
+            (
+                "PullRequestEvent",
+                "opened",
+                8_212_511_644_671,
+                Some((329_899_999_999_998, false)),
+            ),
+            // absurd ids: nothing overflows
+            ("PullRequestEvent", "closed", i64::MAX, None),
+            ("IssueCommentEvent", "created", i64::MAX, None),
+            ("IssuesEvent", "opened", 329_900_000_000_000, None),
+        ];
+        for (i, (e_type, action, object_id, want)) in cases.iter().enumerate() {
+            assert_eq!(
+                artificial_twin_id(e_type, action, *object_id),
+                *want,
+                "case {} ({e_type}, {action:?}, {object_id})",
+                i + 1
+            );
+        }
+        // the ids are exactly the ones the restore passes use
+        let id = |t: &str, a: &str| artificial_twin_id(t, a, 9).map(|(id, _)| id);
+        assert_eq!(
+            id("IssueCommentEvent", "created"),
+            Some(ARTIFICIAL_COMMENT_ID_BASE + 9)
+        );
+        assert_eq!(
+            id("PullRequestReviewCommentEvent", "created"),
+            Some(ARTIFICIAL_REVIEW_COMMENT_ID_BASE + 9)
+        );
+        assert_eq!(
+            id("CommitCommentEvent", "created"),
+            Some(ARTIFICIAL_COMMIT_COMMENT_ID_BASE + 9)
+        );
+        assert_eq!(
+            id("PullRequestReviewEvent", "created"),
+            Some(ARTIFICIAL_REVIEW_ID_BASE + 9)
+        );
+        assert_eq!(id("ForkEvent", "forked"), Some(ARTIFICIAL_FORK_ID_BASE + 9));
+        assert_eq!(
+            id("ReleaseEvent", "published"),
+            Some(ARTIFICIAL_RELEASE_ID_BASE + 9)
+        );
+        assert_eq!(
+            id("IssuesEvent", "closed"),
+            Some(ARTIFICIAL_ISSUE_ID_BASE + 19)
+        );
+        assert_eq!(
+            id("PullRequestEvent", "merged"),
+            Some(ARTIFICIAL_PR_ID_BASE + 19)
+        );
+    }
+
+    /// A native closing and the artificial closing are the same closure when they are at
+    /// most 300 s apart (the cases of Go `TestArtificialTwinTimeMatch`).
+    #[test]
+    fn artificial_twin_time_matches() {
+        let at = Utc.with_ymd_and_hms(2026, 12, 3, 12, 30, 0).unwrap();
+        let cases: [(i64, bool); 13] = [
+            (0, true),
+            (1, true),
+            (-1, true),
+            (8, true),
+            (-215, true),
+            (300, true),
+            (-300, true),
+            (301, false),
+            (-301, false),
+            (-598, false),
+            (3600, false),
+            (-15849, false),
+            (1_216_945, false),
+        ];
+        for (seconds, want) in cases {
+            let native = at + Duration::seconds(seconds);
+            assert_eq!(artificial_twin_time_match(native, at), want, "{seconds} s");
+            // any pair of time zones
+            let east = FixedOffset::east_opt(3600).unwrap();
+            assert_eq!(
+                artificial_twin_time_match(native.with_timezone(&east), at),
+                want,
+                "{seconds} s, +01:00"
+            );
+        }
+        assert!(!artificial_twin_time_match(
+            at + Duration::milliseconds(300_500),
+            at
+        ));
+        assert_eq!(ARTIFICIAL_TWIN_TOLERANCE, 300);
     }
 }

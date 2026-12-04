@@ -221,3 +221,123 @@ func TestSplitNativeEventID(t *testing.T) {
 		}
 	}
 }
+
+// The artificial twin of a native event: the id a ghapi2db restore pass stores the same activity under
+func TestArtificialTwinID(t *testing.T) {
+	const base int64 = 281474976710656
+	var testCases = []struct {
+		eType    string
+		action   string
+		objectID int64
+		twinID   int64
+		timed    bool
+		ok       bool
+	}{
+		// comments: class base + comment id, only the creation
+		{"IssueCommentEvent", "created", 7376117492, base + 4000000000000 + 7376117492, false, true},
+		{"IssueCommentEvent", "", 5, base + 4000000000000 + 5, false, true},
+		{"IssueCommentEvent", "edited", 5, 0, false, false},
+		{"IssueCommentEvent", "deleted", 5, 0, false, false},
+		{"PullRequestReviewCommentEvent", "created", 3500000001, base + 8000000000000 + 3500000001, false, true},
+		{"PullRequestReviewCommentEvent", "edited", 3500000001, 0, false, false},
+		{"CommitCommentEvent", "created", 170000001, base + 12000000000000 + 170000001, false, true},
+		{"CommitCommentEvent", "", 170000001, base + 12000000000000 + 170000001, false, true},
+		// reviews: only the submission, an update or a dismissal of the same review is another activity
+		{"PullRequestReviewEvent", "created", 4400000001, base + 16000000000000 + 4400000001, false, true},
+		{"PullRequestReviewEvent", "updated", 4400000001, 0, false, false},
+		{"PullRequestReviewEvent", "dismissed", 4400000001, 0, false, false},
+		// forks (any action) and releases (published)
+		{"ForkEvent", "forked", 1100000001, base + 20000000000000 + 1100000001, false, true},
+		{"ForkEvent", "", 1100000001, base + 20000000000000 + 1100000001, false, true},
+		{"ReleaseEvent", "published", 250000001, base + 24000000000000 + 250000001, false, true},
+		{"ReleaseEvent", "", 250000001, base + 24000000000000 + 250000001, false, true},
+		{"ReleaseEvent", "created", 250000001, 0, false, false},
+		// issues and pull requests: 2*id (opened), 2*id + 1 (closed, timed); a merge is a closing
+		{"IssuesEvent", "opened", 3600000001, base + 28000000000000 + 7200000002, false, true},
+		{"IssuesEvent", "closed", 3600000001, base + 28000000000000 + 7200000003, true, true},
+		{"IssuesEvent", "reopened", 3600000001, 0, false, false},
+		{"IssuesEvent", "labeled", 3600000001, 0, false, false},
+		{"IssuesEvent", "", 3600000001, 0, false, false},
+		{"PullRequestEvent", "opened", 2900000001, base + 32000000000000 + 5800000002, false, true},
+		{"PullRequestEvent", "closed", 2900000001, base + 32000000000000 + 5800000003, true, true},
+		{"PullRequestEvent", "merged", 2900000001, base + 32000000000000 + 5800000003, true, true},
+		{"PullRequestEvent", "reopened", 2900000001, 0, false, false},
+		{"PullRequestEvent", "synchronize", 2900000001, 0, false, false},
+		{"PullRequestEvent", "", 2900000001, 0, false, false},
+		// no restore pass creates a twin for these
+		{"PushEvent", "", 1, 0, false, false},
+		{"WatchEvent", "started", 1, 0, false, false},
+		{"CreateEvent", "", 1, 0, false, false},
+		{"DeleteEvent", "", 1, 0, false, false},
+		{"MemberEvent", "added", 1, 0, false, false},
+		{"GollumEvent", "", 1, 0, false, false},
+		{"PublicEvent", "", 1, 0, false, false},
+		{"DiscussionEvent", "created", 1, 0, false, false},
+		{"", "created", 1, 0, false, false},
+		// no object id
+		{"IssueCommentEvent", "created", 0, 0, false, false},
+		{"IssuesEvent", "opened", -1, 0, false, false},
+		// an id that would reach the sync events range is never restored
+		{"PullRequestEvent", "opened", 8212511644672, 0, false, false},
+		{"PullRequestEvent", "opened", 8212511644671, 329899999999998, false, true},
+		// absurd ids: nothing overflows
+		{"PullRequestEvent", "closed", 9223372036854775807, 0, false, false},
+		{"IssueCommentEvent", "created", 9223372036854775807, 0, false, false},
+		{"IssuesEvent", "opened", 329900000000000, 0, false, false},
+	}
+	for index, test := range testCases {
+		twinID, timed, ok := lib.ArtificialTwinID(test.eType, test.action, test.objectID)
+		if twinID != test.twinID || timed != test.timed || ok != test.ok {
+			t.Errorf(
+				"test number %d (%s, %q, %d): expected (%d, %v, %v), got (%d, %v, %v)",
+				index+1, test.eType, test.action, test.objectID, test.twinID, test.timed, test.ok, twinID, timed, ok,
+			)
+		}
+	}
+	// the ids are exactly the ones the restore passes use
+	if id, _, _ := lib.ArtificialTwinID("IssueCommentEvent", "created", 9); id != lib.ArtificialCommentIDBase+9 {
+		t.Errorf("issue comment twin: %d", id)
+	}
+	if id, _, _ := lib.ArtificialTwinID("PullRequestReviewCommentEvent", "created", 9); id != lib.ArtificialReviewCommentIDBase+9 {
+		t.Errorf("review comment twin: %d", id)
+	}
+	if id, _, _ := lib.ArtificialTwinID("CommitCommentEvent", "created", 9); id != lib.ArtificialCommitCommentIDBase+9 {
+		t.Errorf("commit comment twin: %d", id)
+	}
+	if id, _, _ := lib.ArtificialTwinID("PullRequestReviewEvent", "created", 9); id != lib.ArtificialReviewIDBase+9 {
+		t.Errorf("review twin: %d", id)
+	}
+	if id, _, _ := lib.ArtificialTwinID("ForkEvent", "forked", 9); id != lib.ArtificialForkIDBase+9 {
+		t.Errorf("fork twin: %d", id)
+	}
+	if id, _, _ := lib.ArtificialTwinID("ReleaseEvent", "published", 9); id != lib.ArtificialReleaseIDBase+9 {
+		t.Errorf("release twin: %d", id)
+	}
+	if id, _, _ := lib.ArtificialTwinID("IssuesEvent", "closed", 9); id != lib.ArtificialIssueIDBase+19 {
+		t.Errorf("issue closed twin: %d", id)
+	}
+	if id, _, _ := lib.ArtificialTwinID("PullRequestEvent", "merged", 9); id != lib.ArtificialPRIDBase+19 {
+		t.Errorf("pull request merged twin: %d", id)
+	}
+}
+
+// A native closing and the artificial closing are the same closure when they are at most 300 s apart
+func TestArtificialTwinTimeMatch(t *testing.T) {
+	at := time.Date(2026, 12, 3, 12, 30, 0, 0, time.UTC)
+	var testCases = []struct {
+		seconds int
+		match   bool
+	}{
+		{0, true}, {1, true}, {-1, true}, {8, true}, {-215, true}, {300, true}, {-300, true},
+		{301, false}, {-301, false}, {-598, false}, {3600, false}, {-15849, false}, {1216945, false},
+	}
+	for index, test := range testCases {
+		native := at.Add(time.Duration(test.seconds) * time.Second)
+		if got := lib.ArtificialTwinTimeMatch(native, at); got != test.match {
+			t.Errorf("test number %d (%d s): expected %v, got %v", index+1, test.seconds, test.match, got)
+		}
+	}
+	if lib.ArtificialTwinTolerance != 300 {
+		t.Errorf("ArtificialTwinTolerance = %d, want 300", lib.ArtificialTwinTolerance)
+	}
+}
