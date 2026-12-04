@@ -16,8 +16,7 @@ use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fs;
 use std::io::Write;
-use std::os::fd::{FromRawFd, OwnedFd};
-use std::os::unix::process::ExitStatusExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock};
@@ -302,17 +301,30 @@ impl<'a> Invocation<'a> {
     }
 }
 
-/// The write end of a pipe whose read end is already closed — what a consumer
-/// that exited early leaves behind; every write to it fails with `EPIPE`.
-fn closed_pipe_writer() -> Stdio {
-    let mut fds = [0 as libc::c_int; 2];
-    // SAFETY: `pipe(2)` fills the two-element array; the read end is closed
-    // right away and the write end is owned by the returned `Stdio` (closed
-    // exactly once when the child has been spawned).
+/// Makes `fd` (stdout or stderr) of the child the write end of a pipe whose read
+/// end is already closed — what a consumer that exited early leaves behind;
+/// every write to it fails with `EPIPE`.
+///
+/// The pipe is made in the child itself, between `fork` and `exec`. Made in the
+/// test process, its read end could be inherited by a child that another test
+/// thread spawns at that moment: that child keeps the pipe open, so the write
+/// succeeds and the test fails now and then.
+fn closed_pipe_in_child(cmd: &mut Command, fd: libc::c_int) {
+    // SAFETY: the closure runs in the forked child and only makes
+    // async-signal-safe calls (`pipe`, `close`, `dup2`).
     unsafe {
-        assert_eq!(libc::pipe(fds.as_mut_ptr()), 0, "pipe(2) failed");
-        libc::close(fds[0]);
-        Stdio::from(OwnedFd::from_raw_fd(fds[1]))
+        cmd.pre_exec(move || {
+            let mut fds = [0 as libc::c_int; 2];
+            if libc::pipe(fds.as_mut_ptr()) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            libc::close(fds[0]);
+            if libc::dup2(fds[1], fd) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            libc::close(fds[1]);
+            Ok(())
+        });
     }
 }
 
@@ -339,17 +351,24 @@ pub fn run(bin: &Path, inv: &Invocation<'_>) -> Outcome {
     if let Some(d) = &inv.cwd {
         cmd.current_dir(d);
     }
+    // A closed pipe replaces the null device in the child (see `closed_pipe_in_child`).
     cmd.stdin(Stdio::piped())
         .stdout(if inv.closed_stdout {
-            closed_pipe_writer()
+            Stdio::null()
         } else {
             Stdio::piped()
         })
         .stderr(if inv.closed_stderr {
-            closed_pipe_writer()
+            Stdio::null()
         } else {
             Stdio::piped()
         });
+    if inv.closed_stdout {
+        closed_pipe_in_child(&mut cmd, libc::STDOUT_FILENO);
+    }
+    if inv.closed_stderr {
+        closed_pipe_in_child(&mut cmd, libc::STDERR_FILENO);
+    }
     let mut child = cmd
         .spawn()
         .unwrap_or_else(|e| panic!("cannot spawn {}: {e}", bin.display()));
@@ -628,5 +647,59 @@ mod duration_tests {
             mask_go_durations("./gha2db_sync ... 303.353479ms"),
             "./gha2db_sync ... <duration>"
         );
+    }
+}
+
+#[cfg(test)]
+mod run_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    /// A closed stdout or stderr stays closed while other threads spawn children
+    /// (the tests of a suite run in parallel): every write to it kills the child
+    /// with `SIGPIPE`. With the pipe made in the test process a child spawned by
+    /// another thread at that moment inherited the read end, and about one write
+    /// in a hundred succeeded.
+    #[test]
+    fn closed_pipe_stays_closed_while_other_threads_spawn() {
+        let sh = Path::new("/bin/sh");
+        let stop = Arc::new(AtomicBool::new(false));
+        let spawners: Vec<_> = (0..16)
+            .map(|_| {
+                let stop = stop.clone();
+                thread::spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        let inv = Invocation::new().arg("-c").arg("sleep 0.002");
+                        run(Path::new("/bin/sh"), &inv);
+                    }
+                })
+            })
+            .collect();
+        let mut wrong = Vec::new();
+        for i in 0..500 {
+            let out = run(
+                sh,
+                &Invocation::new().arg("-c").arg("echo x").closed_stdout(),
+            );
+            if (out.code, out.signal) != (None, Some(SIGPIPE)) {
+                wrong.push((i, "stdout", out.code, out.signal));
+            }
+            let out = run(
+                sh,
+                &Invocation::new()
+                    .arg("-c")
+                    .arg("echo x >&2")
+                    .closed_stderr(),
+            );
+            if (out.code, out.signal) != (None, Some(SIGPIPE)) {
+                wrong.push((i, "stderr", out.code, out.signal));
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        for s in spawners {
+            s.join().unwrap();
+        }
+        assert!(wrong.is_empty(), "{} of 1000 writes: {wrong:?}", wrong.len());
     }
 }
