@@ -29,7 +29,7 @@ the difference.
 | `sqlitedb`   | `cmd/sqlitedb`    | `cmd/sqlitedb`    | 5 / 36 (SQLite)        |
 | `merge_dbs`  | `cmd/merge_dbs`   | `cmd/merge_dbs`   | 4 / 49 (PostgreSQL)    |
 | `reconcile_dbs` | `cmd/reconcile_dbs` | `cmd/reconcile_dbs` | 14 (+6 lib) / 42 (PostgreSQL) |
-| `gha2db_sync` | `cmd/gha2db_sync` | `cmd/gha2db_sync` | 9 / 92 (PostgreSQL)   |
+| `gha2db_sync` | `cmd/gha2db_sync` | `cmd/gha2db_sync` | 9 / 93 (PostgreSQL)   |
 | `import_affs` | `cmd/import_affs` | `cmd/import_affs` | 18 / 63 (PostgreSQL)  |
 | `calc_metric` | `cmd/calc_metric` | `cmd/calc_metric` | 6 / 98 (PostgreSQL)   |
 | `annotations` | `cmd/annotations` | `cmd/annotations` | 5 / 73 (PostgreSQL + git) |
@@ -929,8 +929,8 @@ one collation-dependent case is ignored on non-glibc PostgreSQL servers.
     ones do during a sync — skipped without `psql`): detection per tool, the
     window and its limits, the marker of an earlier sync, fatal and allowed
     failures, partial, reset, forced and metrics-only runs, `start_from`/
-    `last_hours`, the printed queries; the marker left in `gha_computed` is
-    compared too. Compared: exit code, stdout
+    `last_hours`, the printed queries, failing count and marker statements;
+    the marker left in `gha_computed` is compared too. Compared: exit code, stdout
     (durations, timestamps, random hours and the scratch paths masked; sorted
     where parallel histograms make the order scheduling dependent), the
     `Error:` lines of stderr, the recorded invocations and the `gha_logs`
