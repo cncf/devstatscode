@@ -29,7 +29,7 @@ the difference.
 | `sqlitedb`   | `cmd/sqlitedb`    | `cmd/sqlitedb`    | 5 / 36 (SQLite)        |
 | `merge_dbs`  | `cmd/merge_dbs`   | `cmd/merge_dbs`   | 4 / 49 (PostgreSQL)    |
 | `reconcile_dbs` | `cmd/reconcile_dbs` | `cmd/reconcile_dbs` | 14 (+6 lib) / 42 (PostgreSQL) |
-| `gha2db_sync` | `cmd/gha2db_sync` | `cmd/gha2db_sync` | 7 / 74 (PostgreSQL)   |
+| `gha2db_sync` | `cmd/gha2db_sync` | `cmd/gha2db_sync` | 9 / 92 (PostgreSQL)   |
 | `import_affs` | `cmd/import_affs` | `cmd/import_affs` | 18 / 63 (PostgreSQL)  |
 | `calc_metric` | `cmd/calc_metric` | `cmd/calc_metric` | 6 / 98 (PostgreSQL)   |
 | `annotations` | `cmd/annotations` | `cmd/annotations` | 5 / 73 (PostgreSQL + git) |
@@ -890,6 +890,30 @@ one collation-dependent case is ignored on non-glibc PostgreSQL servers.
     `wait_after_fail` and the histogram jobs collected and run at the end —
     `GHA2DB_ST`/`GHA2DB_NCPUS`/`GHA2DB_MAX_HIST` threads —, `GHA2DB_ONLY_ENV`,
     the closing `Time:` line.
+  * Late data (`GHA2DB_LATE_DATA_HOURS`, default 48, `0` = off; not with
+    `GHA2DB_STARTDT_FORCE`): the tools of a sync add events and commits to
+    hours whose time series are already calculated — `gha2db` with a late
+    GH Archive or OpenDigger hour (OpenDigger delivers pushes, branch events
+    and review comments up to about 33 hours late), `get_repos`, `ghapi2db`,
+    `reconcile_dbs`. The sync counts the `gha_events` and `gha_commits` rows
+    of each of the last 48 calculated hours before the tools and again after
+    `structure`; the oldest hour whose counts differ is stored as the
+    `gha_computed` marker `late_data` (`Late data: N already calculated
+    hour(s) got new events or commits in this sync, the oldest is <hour>`).
+    Time series (not histograms, tags, annotations or columns) that would
+    start at the newest calculated hour start at the oldest marker instead,
+    at most 48 hours back (`Late data: time series are calculated from <hour>
+    instead of <hour>`); their daily, weekly, … periods are due when their
+    boundary lies after that start; `start_from` and `last_hours` limit it
+    like the regular start. The marker is removed after the metrics. It
+    stays when the sync fails before that, when a time series metric was
+    allowed to fail, and in `GHA2DB_ONLY_METRICS`/`GHA2DB_SKIP_METRICS` runs;
+    `GHA2DB_RESETTSDB` removes it without using it, `GHA2DB_FORCE_PERIODS`
+    leaves it alone, `GHA2DB_SKIPPDB` uses it without counting. Nothing here
+    can stop a sync: a failed count or marker statement is one `Late data:
+    error …` line and the series are calculated as before; a database without
+    `gha_events`, `gha_commits` or `gha_computed` is not counted. Not
+    covered: data older than the window and rows added outside a sync.
   * Go⇄Rust tests: `cmd/gha2db_sync/tests/compat.rs` — every sub-command is a
     fake script recording its arguments and `GHA2DB_*` environment; scratch
     project databases (`gha_events`/`gha_parsed`/`gha_computed`/quick ranges)
@@ -900,7 +924,13 @@ one collation-dependent case is ignored on non-glibc PostgreSQL servers.
     markers, histograms in ST and MT modes with tolerated/fatal failures and
     `wait_after_fail`, env maps, `series_name_map`/`desc`/`drop`, all the
     fatal paths (missing/unknown project or yaml, bad periods/aggregates,
-    failing sub-commands, invalid env keys). Compared: exit code, stdout
+    failing sub-commands, invalid env keys); late data (the fake tools add
+    and remove `gha_events`/`gha_commits` rows through `psql` like the real
+    ones do during a sync — skipped without `psql`): detection per tool, the
+    window and its limits, the marker of an earlier sync, fatal and allowed
+    failures, partial, reset, forced and metrics-only runs, `start_from`/
+    `last_hours`, the printed queries; the marker left in `gha_computed` is
+    compared too. Compared: exit code, stdout
     (durations, timestamps, random hours and the scratch paths masked; sorted
     where parallel histograms make the order scheduling dependent), the
     `Error:` lines of stderr, the recorded invocations and the `gha_logs`

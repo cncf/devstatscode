@@ -9,7 +9,10 @@
 //!    metrics;
 //! 2. unless `GHA2DB_SKIPPDB`: old DB logs are cleared, then `gha2db`
 //!    (the new GHA hours), `get_repos` (commits of the new hours), `ghapi2db`
-//!    (non fatal) and `structure` (post-process SQLs) are run;
+//!    (non fatal) and `structure` (post-process SQLs) are run; when these
+//!    tools changed hours whose time series are already calculated (late
+//!    data, the last `GHA2DB_LATE_DATA_HOURS` hours are compared), the time
+//!    series of step 3 start at the oldest such hour;
 //! 3. unless `GHA2DB_SKIPTSDB`: `tags` (once a day, or with
 //!    `GHA2DB_RESETTSDB`), `columns` after tags, `annotations` (once a day),
 //!    then every metric of `metrics.yaml` for every period/aggregate that is
@@ -29,7 +32,11 @@ use std::time::{Duration, Instant};
 
 use devstatscode::chrono::{DateTime, FixedOffset, Local, TimeZone, Timelike, Utc};
 use devstatscode::exec::exec_command;
-use devstatscode::pg::api::{fatal_on_pg_err, get_tag_values, query_row_sql, table_exists};
+use devstatscode::pg::api::{
+    exec_sql, fatal_on_pg_err, get_tag_values, insert_ignore, n_value, n_values, query_row_sql,
+    query_sql, table_exists,
+};
+use devstatscode::pg::{PgConn, PgError, SqlArg};
 use devstatscode::yamlv2::de as yde;
 use devstatscode::{
     computed, fatal_on_err, fatal_on_error, fatalf, gofmt, io, log, pg, printf, projects, rng,
@@ -546,6 +553,90 @@ fn expand_metrics(ctx: &Ctx, all_metrics: Vec<Metric>) -> Vec<Metric> {
     metrics_list
 }
 
+/// Go `lateDataKey`: `gha_computed` marker — an hour that got new events or commits after its
+/// time series were calculated.
+const LATE_DATA_KEY: &str = "late_data";
+
+/// The number of events and commits of an hour (Go `[2]int`).
+type LateCounts = BTreeMap<DateTime<Utc>, [i64; 2]>;
+
+/// Go `lateDataCounts`: the number of events and commits of every hour in `[from, to)` — what
+/// the time series of those hours were calculated from. `None` when the hours cannot be counted
+/// (no such tables, a failed query): the time series are then calculated as before.
+fn late_data_counts(
+    con: &PgConn,
+    ctx: &Ctx,
+    from: DateTime<Utc>,
+    to: DateTime<Utc>,
+) -> Option<LateCounts> {
+    for table in ["gha_events", "gha_commits", "gha_computed"] {
+        if !table_exists(con, ctx, table) {
+            return None;
+        }
+    }
+    let mut counts = LateCounts::new();
+    let args = [
+        SqlArg::from(gotime::to_ymdhms_date(from)),
+        SqlArg::from(gotime::to_ymdhms_date(to)),
+    ];
+    let queries = [
+        format!(
+            "select date_trunc('hour', created_at), count(*) from gha_events where created_at >= {} and created_at < {} group by 1",
+            n_value(1),
+            n_value(2)
+        ),
+        format!(
+            "select date_trunc('hour', dup_created_at), count(*) from gha_commits where dup_created_at >= {} and dup_created_at < {} group by 1",
+            n_value(1),
+            n_value(2)
+        ),
+    ];
+    for (idx, query) in queries.iter().enumerate() {
+        let mut count = || -> Result<(), PgError> {
+            let mut rows = query_sql(con, ctx, query, &args)?;
+            while rows.next() {
+                let mut hour = DateTime::<Utc>::default();
+                let mut n: i64 = 0;
+                rows.scan(&mut [&mut hour, &mut n])?;
+                counts.entry(gotime::hour_start(hour)).or_insert([0, 0])[idx] = n;
+            }
+            rows.err()
+        };
+        if let Err(err) = count() {
+            printf!(
+                "Late data: error counting the hours: {}, time series are calculated as before\n",
+                err
+            );
+            return None;
+        }
+    }
+    Some(counts)
+}
+
+/// Go `lateDataOldest`: the hours whose number of events or commits differs between two
+/// [`late_data_counts`] results — how many there are and the oldest one.
+fn late_data_oldest(before: &LateCounts, after: &LateCounts) -> (Option<DateTime<Utc>>, usize) {
+    let mut oldest: Option<DateTime<Utc>> = None;
+    let mut hours = 0;
+    let mut changed = |hour: DateTime<Utc>| {
+        hours += 1;
+        if oldest.is_none_or(|o| hour < o) {
+            oldest = Some(hour);
+        }
+    };
+    for (hour, count) in after {
+        if before.get(hour).copied().unwrap_or([0, 0]) != *count {
+            changed(*hour);
+        }
+    }
+    for hour in before.keys() {
+        if !after.contains_key(hour) {
+            changed(*hour);
+        }
+    }
+    (oldest, hours)
+}
+
 fn sync(ctx: &mut Ctx, args: &[String]) {
     // Orgs & repos
     let s_org = args.first().cloned().unwrap_or_default();
@@ -610,6 +701,19 @@ fn sync(ctx: &mut Ctx, args: &[String]) {
     let from_hour = from.t.hour().to_string();
     let to_date = gotime::to_ymd_date(to.t);
     let to_hour = to.t.hour().to_string();
+
+    // Late data: what the hours with calculated time series hold before the tools of this sync add anything
+    // (the last ctx.late_data_hours of them; not when the start date is forced)
+    let late_to = gotime::hour_start(max_dt_tsdb.wall_as_utc());
+    let late_limit = devstatscode::chrono::Duration::try_hours(ctx.late_data_hours)
+        .and_then(|hours| late_to.checked_sub_signed(hours));
+    let late_on = ctx.late_data_hours > 0 && !ctx.force_start_date && late_limit.is_some();
+    let late_limit = late_limit.unwrap_or(late_to);
+    let late_before = if late_on && !ctx.skip_pdb {
+        late_data_counts(&con, ctx, late_limit, late_to)
+    } else {
+        None
+    };
 
     // Get new GHAs
     if !ctx.skip_pdb {
@@ -696,6 +800,35 @@ fn sync(ctx: &mut Ctx, args: &[String]) {
         env.insert("GHA2DB_MGETC".into(), "y".into());
         let res = exec_command(ctx, &[format!("{cmd_prefix}structure")], &env);
         fatal_on_err(res);
+
+        // Late data: gha2db (a late GH Archive or OpenDigger hour), get_repos, ghapi2db and reconcile_dbs add events
+        // and commits for hours whose time series are already calculated. The oldest such hour is remembered until
+        // the time series are calculated again from it (a sync that fails before that does not lose it).
+        if let Some(before) = &late_before {
+            if let Some(after) = late_data_counts(&con, ctx, late_limit, late_to) {
+                if let (Some(oldest), hours) = late_data_oldest(before, &after) {
+                    printf!(
+                        "Late data: {} already calculated hour(s) got new events or commits in this sync, the oldest is {}\n",
+                        hours,
+                        gotime::to_ymdh_date(oldest)
+                    );
+                    if let Err(err) = exec_sql(
+                        &con,
+                        ctx,
+                        &insert_ignore(&format!("into gha_computed(metric, dt) {}", n_values(2))),
+                        &[
+                            SqlArg::from(LATE_DATA_KEY),
+                            SqlArg::from(gotime::to_ymdhms_date(oldest)),
+                        ],
+                    ) {
+                        printf!(
+                            "Late data: error remembering the hour: {}, time series are calculated as before\n",
+                            err
+                        );
+                    }
+                }
+            }
+        }
     }
 
     // Calc metric
@@ -713,6 +846,50 @@ fn sync(ctx: &mut Ctx, args: &[String]) {
             from = max_dt_tsdb;
         }
         printf!("TS range: {} - {}\n", from.ymdh(), to.ymdh());
+        // Late data: time series (not histograms) are calculated again from the oldest remembered hour, at most
+        // ctx.late_data_hours back. Not when everything is recalculated anyway or the periods are forced.
+        let mut late_from = from;
+        let late_marked =
+            late_on && ctx.compute_periods.is_none() && table_exists(&con, ctx, "gha_computed");
+        let mut late_keep = false;
+        if late_marked && !ctx.reset_tsdb {
+            let mut late_dt: Option<DateTime<FixedOffset>> = None;
+            match query_row_sql(
+                &con,
+                ctx,
+                &format!(
+                    "select min(dt) from gha_computed where metric = {}",
+                    n_value(1)
+                ),
+                &[SqlArg::from(LATE_DATA_KEY)],
+            )
+            .scan(&mut [&mut late_dt])
+            {
+                Err(err) => {
+                    printf!(
+                        "Late data: error reading the remembered hour: {}, time series are calculated as before\n",
+                        err
+                    );
+                    late_keep = true;
+                }
+                Ok(()) => {
+                    if let Some(late_dt) = late_dt {
+                        let mut dt = gotime::hour_start(gotime::wall_as_utc(&late_dt));
+                        if dt < late_limit {
+                            dt = late_limit;
+                        }
+                        if dt < from.t {
+                            late_from = GoTime::utc(dt);
+                            printf!(
+                                "Late data: time series are calculated from {} instead of {}\n",
+                                late_from.ymdh(),
+                                from.ymdh()
+                            );
+                        }
+                    }
+                }
+            }
+        }
         // tags/annotations/columns are recomputed once per day: on the first sync after a day boundary
         let daily_recalc = ctx.reset_tsdb
             || gotime::day_boundary_crossed(ctx, from.wall_as_utc(), to.wall_as_utc());
@@ -839,6 +1016,24 @@ fn sync(ctx: &mut Ctx, args: &[String]) {
                 }
                 continue;
             }
+            // late data: a time series that starts at the newest calculated hour starts at the oldest hour that got
+            // new data instead (start_from and last_hours limit that start too), and its periods are due from there
+            let mut due_from = from;
+            if !metric.histogram && late_from.t < from.t && !changed {
+                from_date = late_from;
+                if let Some(start_from) = metric.start_from {
+                    if from_date.t < start_from {
+                        from_date = GoTime::parsed(start_from);
+                    }
+                }
+                if metric.last_hours > 0 {
+                    let dt = GoTime::now_minus_hours(metric.last_hours);
+                    if from_date.t < dt.t {
+                        from_date = dt;
+                    }
+                }
+                due_from = from_date;
+            }
             let mut extra_params: Vec<String> = Vec::new();
             if ctx.project_scale != 1.0 {
                 extra_params.push(format!("project_scale:{:.6}", ctx.project_scale));
@@ -919,7 +1114,7 @@ fn sync(ctx: &mut Ctx, args: &[String]) {
                             ctx,
                             period,
                             range_start,
-                            from.wall_as_utc(),
+                            due_from.wall_as_utc(),
                             to.wall_as_utc(),
                             metric.histogram,
                         );
@@ -1064,6 +1259,8 @@ fn sync(ctx: &mut Ctx, args: &[String]) {
                             fatal_on_err(res);
                         } else if let Err(err) = res {
                             printf!("WARNING: {} failed: {}\n", metric.go_string(), err);
+                            // late data: this time series was not calculated, the hour stays remembered
+                            late_keep = true;
                             if metric.wait_after_fail > 0 {
                                 printf!(
                                     "WARNING: {} failed: waiting {} seconds\n",
@@ -1134,6 +1331,21 @@ fn sync(ctx: &mut Ctx, args: &[String]) {
             } else {
                 printf!(
                     "Skipping `columns` recalculation, it is only computed once per day, on the first sync after a day boundary, or if tags were ran during this sync\n"
+                );
+            }
+        }
+
+        // Late data: all time series are calculated from the remembered hour, it is not needed any more
+        if late_marked && !late_keep && !only_metrics && !skip_metrics {
+            if let Err(err) = exec_sql(
+                &con,
+                ctx,
+                &format!("delete from gha_computed where metric = {}", n_value(1)),
+                &[SqlArg::from(LATE_DATA_KEY)],
+            ) {
+                printf!(
+                    "Late data: error clearing the remembered hour: {}, time series are calculated from it again\n",
+                    err
                 );
             }
         }
@@ -1294,6 +1506,163 @@ mod tests {
         );
         std::env::remove_var("G2R_SYNC_SET");
         std::env::remove_var("G2R_SYNC_EMPTY");
+    }
+
+    /// The hours whose number of events or commits differs between two counts, and the oldest
+    /// of them (the cases of Go `TestLateDataOldest`).
+    #[test]
+    fn late_data_oldest_changed_hours() {
+        let h = |day: u32, hour: u32| Utc.with_ymd_and_hms(2026, 12, day, hour, 0, 0).unwrap();
+        type Rows = Vec<(DateTime<Utc>, [i64; 2])>;
+        // name, counts before, counts after, the oldest changed hour, the number of changed hours
+        type Case = (&'static str, Rows, Rows, Option<DateTime<Utc>>, usize);
+        let counts = |rows: &Rows| rows.iter().copied().collect::<LateCounts>();
+        let cases: Vec<Case> = vec![
+            ("nothing counted", vec![], vec![], None, 0),
+            (
+                "nothing changed",
+                vec![(h(3, 5), [10, 2]), (h(3, 6), [4, 0])],
+                vec![(h(3, 5), [10, 2]), (h(3, 6), [4, 0])],
+                None,
+                0,
+            ),
+            (
+                "one hour got events",
+                vec![(h(3, 5), [10, 2]), (h(3, 6), [4, 0])],
+                vec![(h(3, 5), [10, 2]), (h(3, 6), [5, 0])],
+                Some(h(3, 6)),
+                1,
+            ),
+            (
+                "one hour got commits only",
+                vec![(h(3, 5), [10, 2]), (h(3, 6), [4, 0])],
+                vec![(h(3, 5), [10, 3]), (h(3, 6), [4, 0])],
+                Some(h(3, 5)),
+                1,
+            ),
+            (
+                "an hour that had nothing before",
+                vec![(h(3, 6), [4, 0])],
+                vec![(h(2, 23), [1, 0]), (h(3, 6), [4, 0])],
+                Some(h(2, 23)),
+                1,
+            ),
+            (
+                "several hours: the oldest one is returned",
+                vec![
+                    (h(2, 20), [7, 1]),
+                    (h(3, 5), [10, 2]),
+                    (h(3, 6), [4, 0]),
+                    (h(3, 7), [1, 1]),
+                ],
+                vec![
+                    (h(2, 20), [7, 1]),
+                    (h(2, 22), [0, 3]),
+                    (h(3, 5), [12, 2]),
+                    (h(3, 6), [4, 0]),
+                    (h(3, 7), [2, 4]),
+                ],
+                Some(h(2, 22)),
+                3,
+            ),
+            (
+                "an hour that lost its rows changed too",
+                vec![(h(3, 5), [10, 2]), (h(3, 6), [4, 0])],
+                vec![(h(3, 6), [4, 0])],
+                Some(h(3, 5)),
+                1,
+            ),
+            (
+                "fewer rows than before",
+                vec![(h(3, 5), [10, 2])],
+                vec![(h(3, 5), [9, 2])],
+                Some(h(3, 5)),
+                1,
+            ),
+            (
+                "an hour counted as empty is no change",
+                vec![(h(3, 6), [4, 0])],
+                vec![(h(3, 5), [0, 0]), (h(3, 6), [4, 0])],
+                None,
+                0,
+            ),
+        ];
+        for (index, (name, before, after, oldest, hours)) in cases.iter().enumerate() {
+            assert_eq!(
+                late_data_oldest(&counts(before), &counts(after)),
+                (*oldest, *hours),
+                "test number {} ({name})",
+                index + 1
+            );
+        }
+    }
+
+    /// The events and commits of every hour of a window, counted in a database (the cases of
+    /// Go `TestLateDataCounts`).
+    #[test]
+    fn late_data_counts_per_hour() {
+        let Some(db) = devstats_compat::pg::TestDb::fresh("gha2db_sync_late_unit") else {
+            return;
+        };
+        let con = db.conn();
+        let h = |day: u32, hour: u32| Utc.with_ymd_and_hms(2026, 12, day, hour, 0, 0).unwrap();
+        let (from, to) = (h(2, 6), h(4, 6));
+
+        // Not counted (and nothing is printed) until all three tables exist
+        for ddl in [
+            "create table gha_computed(metric text not null, dt timestamp not null, primary key(metric, dt))",
+            "create table gha_events(id bigint primary key, created_at timestamp not null)",
+        ] {
+            db.exec(ddl);
+            assert_eq!(late_data_counts(&con, &db.ctx, from, to), None, "after {ddl}");
+        }
+        db.exec(
+            "create table gha_commits(sha text primary key, dup_created_at timestamp not null)",
+        );
+        assert_eq!(
+            late_data_counts(&con, &db.ctx, from, to),
+            Some(LateCounts::new())
+        );
+
+        // The window starts at `from` (inclusive) and ends before `to`
+        db.exec(
+            "insert into gha_events(id, created_at) values \
+             (1, '2026-12-03 05:10:00'), (2, '2026-12-03 05:50:59'), (3, '2026-12-03 06:00:00'), \
+             (4, '2026-12-02 06:00:00'), (5, '2026-12-02 05:59:59'), (6, '2026-12-04 06:00:00'); \
+             insert into gha_commits(sha, dup_created_at) values \
+             ('a', '2026-12-03 05:30:00'), ('b', '2026-12-03 09:15:00'), ('c', '2026-12-03 09:45:00'), \
+             ('d', '2026-12-04 07:00:00')",
+        );
+        let before = late_data_counts(&con, &db.ctx, from, to).unwrap();
+        let expected: LateCounts = [
+            (h(2, 6), [1, 0]),
+            (h(3, 5), [2, 1]),
+            (h(3, 6), [1, 0]),
+            (h(3, 9), [0, 2]),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(before, expected);
+
+        // The tools of a sync add an event and a commit to earlier hours and remove an event
+        db.exec(
+            "insert into gha_events(id, created_at) values (7, '2026-12-03 02:20:00'), (8, '2026-12-04 06:30:00'); \
+             insert into gha_commits(sha, dup_created_at) values ('e', '2026-12-03 05:59:59'); \
+             delete from gha_events where id = 3",
+        );
+        let after = late_data_counts(&con, &db.ctx, from, to).unwrap();
+        let expected: LateCounts = [
+            (h(2, 6), [1, 0]),
+            (h(3, 2), [1, 0]),
+            (h(3, 5), [2, 2]),
+            (h(3, 9), [0, 2]),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(after, expected);
+        assert_eq!(late_data_oldest(&before, &after), (Some(h(3, 2)), 3));
+        assert_eq!(late_data_oldest(&after, &after), (None, 0));
+        con.close();
     }
 
     #[test]

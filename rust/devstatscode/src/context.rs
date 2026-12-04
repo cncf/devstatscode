@@ -282,6 +282,8 @@ pub struct Ctx {
     pub opendigger_url: String,
     /// From GHA2DB_SKIP_OPENDIGGER, gha2db tool, if set then only GH Archive is used (no OpenDigger hour is requested), default false
     pub skip_opendigger: bool,
+    /// From GHA2DB_LATE_DATA_HOURS, gha2db_sync tool, time series are calculated again from the oldest hour that got new events or commits in this sync when it is at most this many hours before the newest calculated hour, default 48 (LateDataHours), 0 = never (calculate from the newest calculated hour only)
+    pub late_data_hours: i64,
     /// From GHA2DB_MAXLOGAGE gha2db_sync tool, maximum age of devstats.gha_logs entries, default "1 week"
     pub clear_db_period: String,
     /// From GHA2DB_MAX_AFFS_LOCK_AGE devstats tool, maximum age of devstats.gha_metrics "affs_lock" age, default "16 hours"
@@ -837,6 +839,9 @@ impl Ctx {
         }
         self.skip_opendigger = env_set("GHA2DB_SKIP_OPENDIGGER");
 
+        // Late data: how far back gha2db_sync calculates time series again when earlier hours got new events or commits
+        self.late_data_hours = env_int("GHA2DB_LATE_DATA_HOURS").unwrap_or(consts::LATE_DATA_HOURS);
+
         // Max DB logs age
         self.clear_db_period = env_string_or("GHA2DB_MAXLOGAGE", "1 week");
 
@@ -1166,6 +1171,7 @@ impl Ctx {
             ("GHArchiveURL", self.gharchive_url.clone()),
             ("OpenDiggerURL", self.opendigger_url.clone()),
             ("SkipOpenDigger", self.skip_opendigger.to_string()),
+            ("LateDataHours", self.late_data_hours.to_string()),
             ("ClearDBPeriod", self.clear_db_period.clone()),
             ("ClearAffsLockPeriod", self.clear_affs_lock_period.clone()),
             ("ClearGiantLockPeriod", self.clear_giant_lock_period.clone()),
@@ -1428,6 +1434,7 @@ mod tests {
             vars_yaml: "metrics/vars.yaml".to_string(),
             vars_fn_yaml: "vars.yaml".to_string(),
             github_oauth: "not_use".to_string(),
+            late_data_hours: 48,
             clear_db_period: "1 week".to_string(),
             clear_affs_lock_period: "16 hours".to_string(),
             clear_giant_lock_period: "40 hours".to_string(),
@@ -1999,6 +2006,20 @@ mod tests {
             },
         },
         Case {
+            name: "Setting late data hours",
+            env: &[("GHA2DB_LATE_DATA_HOURS", "24")],
+            set: |c| {
+                c.late_data_hours = 24;
+            },
+        },
+        Case {
+            name: "Switching the late data refresh off",
+            env: &[("GHA2DB_LATE_DATA_HOURS", "0")],
+            set: |c| {
+                c.late_data_hours = 0;
+            },
+        },
+        Case {
             name: "Setting clear DB logs period",
             env: &[("GHA2DB_MAXLOGAGE", "3 days"), ("GHA2DB_MAX_AFFS_LOCK_AGE", "2 days"), ("GHA2DB_MAX_GIANT_LOCK_AGE", "4 days")],
             set: |c| {
@@ -2519,7 +2540,7 @@ mod tests {
             },
         },
         ];
-        assert_eq!(cases.len(), 130);
+        assert_eq!(cases.len(), 132);
         let default = default_context();
         for (index, case) in cases.iter().enumerate() {
             let mut expected = default.copy_context();

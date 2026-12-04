@@ -65,6 +65,7 @@ type Ctx struct {
 	GHArchiveURL             string                       // From GHA2DB_GHARCHIVE_URL gha2db tool, override GH Archive base URL (mirrors / testing), default "" = http://data.gharchive.org/
 	OpenDiggerURL            string                       // From GHA2DB_OPENDIGGER_URL gha2db tool, override the OpenDigger archive base URL (the second event source, hours since 2026-09-06; mirrors / testing), default "" = https://gharchive.open-digger.net/
 	SkipOpenDigger           bool                         // From GHA2DB_SKIP_OPENDIGGER, gha2db tool, if set then only GH Archive is used (no OpenDigger hour is requested), default false
+	LateDataHours            int                          // From GHA2DB_LATE_DATA_HOURS, gha2db_sync tool, time series are calculated again from the oldest hour that got new events or commits in this sync when it is at most this many hours before the newest calculated hour, default 48 (LateDataHours), 0 = never (calculate from the newest calculated hour only)
 	ClearDBPeriod            string                       // From GHA2DB_MAXLOGAGE gha2db_sync tool, maximum age of devstats.gha_logs entries, default "1 week"
 	ClearAffsLockPeriod      string                       // From GHA2DB_MAX_AFFS_LOCK_AGE devstats tool, maximum age of devstats.gha_metrics "affs_lock" age, default "16 hours"
 	ClearGiantLockPeriod     string                       // From GHA2DB_MAX_GIANT_LOCK_AGE devstats tool, maximum age of devstats.gha_metrics "giant_lock" age, default "40 hours"
@@ -571,6 +572,15 @@ func (ctx *Ctx) Init() {
 		ctx.OpenDiggerURL += "/"
 	}
 	ctx.SkipOpenDigger = os.Getenv("GHA2DB_SKIP_OPENDIGGER") != ""
+
+	// Late data: how far back gha2db_sync calculates time series again when earlier hours got new events or commits
+	if os.Getenv("GHA2DB_LATE_DATA_HOURS") == "" {
+		ctx.LateDataHours = LateDataHours
+	} else {
+		hours, err := strconv.Atoi(os.Getenv("GHA2DB_LATE_DATA_HOURS"))
+		FatalNoLog(err)
+		ctx.LateDataHours = hours
+	}
 
 	// Max DB logs age
 	ctx.ClearDBPeriod = os.Getenv("GHA2DB_MAXLOGAGE")
@@ -1092,6 +1102,7 @@ func (ctx *Ctx) CopyContext() *Ctx {
 		GHArchiveURL:             ctx.GHArchiveURL,
 		OpenDiggerURL:            ctx.OpenDiggerURL,
 		SkipOpenDigger:           ctx.SkipOpenDigger,
+		LateDataHours:            ctx.LateDataHours,
 		ClearDBPeriod:            ctx.ClearDBPeriod,
 		ClearAffsLockPeriod:      ctx.ClearAffsLockPeriod,
 		ClearGiantLockPeriod:     ctx.ClearGiantLockPeriod,

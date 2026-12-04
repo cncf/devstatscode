@@ -1,6 +1,7 @@
 package main
 
 import (
+	"database/sql"
 	"fmt"
 	"math/rand"
 	"os"
@@ -253,6 +254,74 @@ func processEnvMap(in map[string]string, period string) (outMap map[string]strin
 	return
 }
 
+// lateDataKey - 'gha_computed' marker: an hour that got new events or commits after its time series were calculated
+const lateDataKey = "late_data"
+
+// lateDataCounts - the number of events and commits of every hour in [from, to): what the time series of those
+// hours were calculated from. ok is false when the hours cannot be counted (no such tables, a failed query): the
+// time series are then calculated as before.
+func lateDataCounts(con *sql.DB, ctx *lib.Ctx, from, to time.Time) (counts map[time.Time][2]int, ok bool) {
+	for _, table := range []string{"gha_events", "gha_commits", "gha_computed"} {
+		if !lib.TableExists(con, ctx, table) {
+			return nil, false
+		}
+	}
+	counts = make(map[time.Time][2]int)
+	count := func(idx int, query string) error {
+		rows, err := lib.QuerySQL(con, ctx, query, lib.ToYMDHMSDate(from), lib.ToYMDHMSDate(to))
+		if err != nil {
+			return err
+		}
+		defer func() { _ = rows.Close() }()
+		for rows.Next() {
+			var (
+				hour time.Time
+				n    int
+			)
+			if err := rows.Scan(&hour, &n); err != nil {
+				return err
+			}
+			hour = lib.HourStart(hour)
+			hourCounts := counts[hour]
+			hourCounts[idx] = n
+			counts[hour] = hourCounts
+		}
+		return rows.Err()
+	}
+	for idx, query := range []string{
+		"select date_trunc('hour', created_at), count(*) from gha_events where created_at >= " + lib.NValue(1) + " and created_at < " + lib.NValue(2) + " group by 1",
+		"select date_trunc('hour', dup_created_at), count(*) from gha_commits where dup_created_at >= " + lib.NValue(1) + " and dup_created_at < " + lib.NValue(2) + " group by 1",
+	} {
+		if err := count(idx, query); err != nil {
+			lib.Printf("Late data: error counting the hours: %v, time series are calculated as before\n", err)
+			return nil, false
+		}
+	}
+	return counts, true
+}
+
+// lateDataOldest - the hours whose number of events or commits differs between two lateDataCounts results: how
+// many there are and the oldest one
+func lateDataOldest(before, after map[time.Time][2]int) (oldest time.Time, hours int) {
+	changed := func(hour time.Time) {
+		hours++
+		if oldest.IsZero() || hour.Before(oldest) {
+			oldest = hour
+		}
+	}
+	for hour, count := range after {
+		if before[hour] != count {
+			changed(hour)
+		}
+	}
+	for hour := range before {
+		if _, ok := after[hour]; !ok {
+			changed(hour)
+		}
+	}
+	return
+}
+
 func sync(ctx *lib.Ctx, args []string) {
 	// Strip function to be used by MapString
 	stripFunc := func(x string) string { return strings.TrimSpace(x) }
@@ -326,6 +395,17 @@ func sync(ctx *lib.Ctx, args []string) {
 	fromHour := strconv.Itoa(from.Hour())
 	toDate := lib.ToYMDDate(to)
 	toHour := strconv.Itoa(to.Hour())
+
+	// Late data: what the hours with calculated time series hold before the tools of this sync add anything
+	// (the last ctx.LateDataHours of them; not when the start date is forced)
+	lateOn := ctx.LateDataHours > 0 && !ctx.ForceStartDate
+	lateTo := lib.HourStart(maxDtTSDB)
+	lateLimit := lateTo.Add(time.Duration(-ctx.LateDataHours) * time.Hour)
+	var lateBefore map[time.Time][2]int
+	lateCounted := false
+	if lateOn && !ctx.SkipPDB {
+		lateBefore, lateCounted = lateDataCounts(con, ctx, lateLimit, lateTo)
+	}
 
 	// Get new GHAs
 	if !ctx.SkipPDB {
@@ -427,6 +507,20 @@ func sync(ctx *lib.Ctx, args []string) {
 			},
 		)
 		lib.FatalOnError(err)
+
+		// Late data: gha2db (a late GH Archive or OpenDigger hour), get_repos, ghapi2db and reconcile_dbs add events
+		// and commits for hours whose time series are already calculated. The oldest such hour is remembered until
+		// the time series are calculated again from it (a sync that fails before that does not lose it).
+		if lateCounted {
+			if lateAfter, ok := lateDataCounts(con, ctx, lateLimit, lateTo); ok {
+				if oldest, hours := lateDataOldest(lateBefore, lateAfter); hours > 0 {
+					lib.Printf("Late data: %d already calculated hour(s) got new events or commits in this sync, the oldest is %s\n", hours, lib.ToYMDHDate(oldest))
+					if _, err := lib.ExecSQL(con, ctx, lib.InsertIgnore("into gha_computed(metric, dt) "+lib.NValues(2)), lateDataKey, lib.ToYMDHMSDate(oldest)); err != nil {
+						lib.Printf("Late data: error remembering the hour: %v, time series are calculated as before\n", err)
+					}
+				}
+			}
+		}
 	}
 
 	// Calc metric
@@ -443,6 +537,28 @@ func sync(ctx *lib.Ctx, args []string) {
 			from = maxDtTSDB
 		}
 		lib.Printf("TS range: %s - %s\n", lib.ToYMDHDate(from), lib.ToYMDHDate(to))
+		// Late data: time series (not histograms) are calculated again from the oldest remembered hour, at most
+		// ctx.LateDataHours back. Not when everything is recalculated anyway or the periods are forced.
+		lateFrom := from
+		lateMarked := lateOn && ctx.ComputePeriods == nil && lib.TableExists(con, ctx, "gha_computed")
+		lateKeep := false
+		if lateMarked && !ctx.ResetTSDB {
+			var lateDt *time.Time
+			err := lib.QueryRowSQL(con, ctx, "select min(dt) from gha_computed where metric = "+lib.NValue(1), lateDataKey).Scan(&lateDt)
+			if err != nil {
+				lib.Printf("Late data: error reading the remembered hour: %v, time series are calculated as before\n", err)
+				lateKeep = true
+			} else if lateDt != nil {
+				dt := lib.HourStart(*lateDt)
+				if dt.Before(lateLimit) {
+					dt = lateLimit
+				}
+				if dt.Before(from) {
+					lateFrom = dt
+					lib.Printf("Late data: time series are calculated from %s instead of %s\n", lib.ToYMDHDate(lateFrom), lib.ToYMDHDate(from))
+				}
+			}
+		}
 		// tags/annotations/columns are recomputed once per day: on the first sync after a day boundary
 		dailyRecalc := ctx.ResetTSDB || lib.DayBoundaryCrossed(ctx, from, to)
 
@@ -593,6 +709,22 @@ func sync(ctx *lib.Ctx, args []string) {
 				}
 				continue
 			}
+			// late data: a time series that starts at the newest calculated hour starts at the oldest hour that got
+			// new data instead (start_from and last_hours limit that start too), and its periods are due from there
+			dueFrom := from
+			if !metric.Histogram && lateFrom.Before(from) && fromDate == from {
+				fromDate = lateFrom
+				if metric.StartFrom != nil && fromDate.Before(*metric.StartFrom) {
+					fromDate = *metric.StartFrom
+				}
+				if metric.LastHours > 0 {
+					dt := time.Now().Add(time.Hour * time.Duration(-metric.LastHours))
+					if fromDate.Before(dt) {
+						fromDate = dt
+					}
+				}
+				dueFrom = fromDate
+			}
 			extraParams := []string{}
 			if ctx.ProjectScale != 1.0 {
 				extraParams = append(extraParams, fmt.Sprintf("project_scale:%f", ctx.ProjectScale))
@@ -674,7 +806,7 @@ func sync(ctx *lib.Ctx, args []string) {
 					if metric.AlwaysRecalc {
 						recalc = true
 					} else {
-						recalc = lib.ComputePeriodAtThisDate(ctx, period, quickRangeStarts[period], from, to, metric.Histogram)
+						recalc = lib.ComputePeriodAtThisDate(ctx, period, quickRangeStarts[period], dueFrom, to, metric.Histogram)
 						// Not due by the calendar rules: still recalculate when there is no 'gha_computed' marker
 						// of a successful 'calc_metric' run since the current period started (crashed sync, allowed failure, ...)
 						if !recalc && ctx.ComputePeriods == nil && !lib.IsPeriodComputed(con, ctx, lib.PeriodComputedKey(seriesNameOrFunc, sqlFile, periodAggr), periodAggr, quickRangeStarts[period], to) {
@@ -758,6 +890,8 @@ func sync(ctx *lib.Ctx, args []string) {
 						} else if err != nil {
 							lib.Printf("WARNING: %+v failed: %+v\n", metric, err)
 							err = nil
+							// late data: this time series was not calculated, the hour stays remembered
+							lateKeep = true
 							if metric.WaitAfterFail > 0 {
 								lib.Printf("WARNING: %+v failed: waiting %d seconds\n", metric, metric.WaitAfterFail)
 								time.Sleep(time.Duration(metric.WaitAfterFail) * time.Second)
@@ -853,6 +987,13 @@ func sync(ctx *lib.Ctx, args []string) {
 				lib.FatalOnError(err)
 			} else {
 				lib.Printf("Skipping `columns` recalculation, it is only computed once per day, on the first sync after a day boundary, or if tags were ran during this sync\n")
+			}
+		}
+
+		// Late data: all time series are calculated from the remembered hour, it is not needed any more
+		if lateMarked && !lateKeep && !onlyMetrics && !skipMetrics {
+			if _, err := lib.ExecSQL(con, ctx, "delete from gha_computed where metric = "+lib.NValue(1), lateDataKey); err != nil {
+				lib.Printf("Late data: error clearing the remembered hour: %v, time series are calculated from it again\n", err)
 			}
 		}
 	}

@@ -235,6 +235,7 @@ func TestInit(t *testing.T) {
 		GHArchiveURL:             "",
 		OpenDiggerURL:            "",
 		SkipOpenDigger:           false,
+		LateDataHours:            48,
 		ClearDBPeriod:            "1 week",
 		ClearAffsLockPeriod:      "16 hours",
 		ClearGiantLockPeriod:     "40 hours",
@@ -1069,6 +1070,32 @@ func TestInit(t *testing.T) {
 				map[string]interface{}{
 					"OpenDiggerURL":  "http://127.0.0.1:8082/",
 					"SkipOpenDigger": true,
+				},
+			),
+		},
+		{
+			"Setting late data hours",
+			map[string]string{
+				"GHA2DB_LATE_DATA_HOURS": "24",
+			},
+			dynamicSetFields(
+				t,
+				defaultContext.CopyContext(),
+				map[string]interface{}{
+					"LateDataHours": 24,
+				},
+			),
+		},
+		{
+			"Switching the late data refresh off",
+			map[string]string{
+				"GHA2DB_LATE_DATA_HOURS": "0",
+			},
+			dynamicSetFields(
+				t,
+				defaultContext.CopyContext(),
+				map[string]interface{}{
+					"LateDataHours": 0,
 				},
 			),
 		},

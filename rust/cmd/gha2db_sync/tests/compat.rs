@@ -23,6 +23,12 @@
 //! `GHA2DB_FORCE_PERIODS` / `always_recalc`, the current hour (`to`). A case
 //! is re-run when the local hour changed between the two runs.
 //!
+//! The late data cases (hours that got new events or commits after their time
+//! series were calculated) add the two tables the sync counts, `gha_events`
+//! and `gha_commits`; their fake tools add rows with `psql` like the real tools
+//! do during a sync (skipped without `psql`), and the `gha_computed` marker
+//! left after the run is compared too.
+//!
 //! Needs a PostgreSQL server (`test.sh` finds one; skipped otherwise).
 
 use std::collections::BTreeMap;
@@ -167,6 +173,8 @@ struct Case {
     sorted: bool,
     /// Run with no other case in parallel (see [`LOGS_LOCK`]).
     exclusive_logs: bool,
+    /// A query run on the side's database after the run (first column, compared between the sides).
+    probe: Option<&'static str>,
 }
 
 impl Case {
@@ -188,6 +196,7 @@ impl Case {
             compare_errors: true,
             sorted: false,
             exclusive_logs: false,
+            probe: None,
         }
     }
     fn args(mut self, a: &[&'static str]) -> Self {
@@ -260,6 +269,10 @@ impl Case {
         self.exclusive_logs = true;
         self
     }
+    fn probe(mut self, sql: &'static str) -> Self {
+        self.probe = Some(sql);
+        self
+    }
     /// Skip everything that depends on the current hour / randomness apart
     /// from the metrics: no tags, annotations, columns.
     fn metrics_only(self) -> Self {
@@ -279,6 +292,8 @@ struct Side {
     out: Outcome,
     /// Was the old log row seeded for this side cleared by the run?
     log_cleared: bool,
+    /// The result of the case's probe query after the run.
+    probe: Option<String>,
 }
 
 impl Side {
@@ -443,12 +458,19 @@ fn run_side(bin: &Path, case: &Case, suffix: &str) -> Option<Side> {
     }
     let out = run(bin, &inv);
     let log_cleared = !old_log_present(&log_msg);
+    let probe = case.probe.map(|sql| {
+        let con = db.conn();
+        let snap = cpg::snapshot(&con, sql, &[]);
+        con.close();
+        snap.column(0).join("\n")
+    });
     Some(Side {
         dir,
         _db: db,
         db_name,
         out,
         log_cleared,
+        probe,
     })
 }
 
@@ -573,6 +595,7 @@ fn both(case: &Case) -> Option<Side> {
             go.log_cleared, rust.log_cleared,
             "old gha_logs row cleared{ctx}"
         );
+        assert_eq!(go.probe, rust.probe, "database state after the run{ctx}");
         return Some(rust);
     }
     unreachable!()
@@ -2929,4 +2952,766 @@ fn fetch_commits_mode_is_passed_to_get_repos() {
         calls(&side)[1].env("GHA2DB_FETCH_COMMITS_MODE").as_deref(),
         Some("0")
     );
+}
+
+// ---------------------------------------------------------------------------
+// Late data: hours that got new events or commits after their time series were calculated
+// ---------------------------------------------------------------------------
+
+type Dur = devstatscode::chrono::Duration;
+
+/// The late data marker left in `gha_computed` after the run: `<oldest hour or none> x<rows>`.
+const LATE_PROBE: &str = "select coalesce(to_char(min(dt), 'YYYY-MM-DD HH24'), 'none') || ' x' || count(*) from gha_computed where metric = 'late_data'";
+
+/// Time series of the hourly, daily and weekly class and two histograms.
+const LATE_YAML: &str = r#"---
+metrics:
+  - name: Events hourly
+    series_name_or_func: events_h
+    sql: events
+    periods: h
+  - name: Daily
+    series_name_or_func: daily
+    sql: daily
+    periods: d
+  - name: Weekly
+    series_name_or_func: weekly
+    sql: weekly
+    periods: w
+  - name: Hist
+    series_name_or_func: hist
+    sql: hist
+    periods: h
+    histogram: true
+  - name: Hist daily
+    series_name_or_func: histd
+    sql: histd
+    periods: d
+    histogram: true
+"#;
+
+/// A database whose time series are calculated up to `now` (the current hour) and whose daily
+/// and weekly periods are computed (markers): nothing but `h` is due unless late data moves the
+/// start. It has the two tables the late data check counts (only the columns it reads).
+fn late_case(name: &'static str, now: DateTime<Utc>) -> Case {
+    markers(
+        Case::new(name)
+            .metrics(LATE_YAML)
+            .metrics_only()
+            .sql("delete from sevents_h")
+            .sql(&format!(
+                "insert into sevents_h(time, value) values('{}', 1)",
+                ts(now)
+            )),
+        &[
+            (p1_key("daily", "daily", "d"), now),
+            (p1_key("weekly", "weekly", "w"), now),
+            (p1_key("histd", "histd", "d"), now),
+        ],
+    )
+    .sql("create table gha_events(id bigint primary key, created_at timestamp not null)")
+    .sql("create table gha_commits(sha text primary key, dup_created_at timestamp not null)")
+    .probe(LATE_PROBE)
+}
+
+/// A late data marker left by an earlier sync.
+fn late_marker(case: Case, dt: DateTime<Utc>) -> Case {
+    markers(case, &[("late_data".to_string(), dt)])
+}
+
+fn event_at(id: i64, dt: DateTime<Utc>) -> String {
+    format!(
+        "insert into gha_events(id, created_at) values({id}, '{}')",
+        ts(dt)
+    )
+}
+
+fn commit_at(sha: &str, dt: DateTime<Utc>) -> String {
+    format!(
+        "insert into gha_commits(sha, dup_created_at) values('{sha}', '{}')",
+        ts(dt)
+    )
+}
+
+/// Shell of a fake tool that changes rows of the side's own database, the way the real tool
+/// does during a sync.
+fn adds(sqls: &[String]) -> &'static str {
+    leak(&format!(
+        r#"PGPASSWORD="$PG_PASS" psql -h "$PG_HOST" -p "$PG_PORT" -U "$PG_USER" -d "$PG_DB" -X -q -v ON_ERROR_STOP=1 -c "{}" > /dev/null || exit 9"#,
+        sqls.join("; ")
+    ))
+}
+
+/// The fake tools of the late data cases need `psql`.
+fn no_psql() -> bool {
+    if cpg::have_psql() {
+        return false;
+    }
+    eprintln!("[compat] psql not found - skipping a late data case");
+    true
+}
+
+fn late_ymdh(dt: DateTime<Utc>) -> String {
+    devstatscode::time::to_ymdh_date(dt.fixed_offset())
+}
+
+/// The marker as [`LATE_PROBE`] reports it.
+fn late_left(dt: DateTime<Utc>, rows: usize) -> Option<String> {
+    Some(format!("{} x{rows}", dt.format("%Y-%m-%d %H")))
+}
+
+fn late_none() -> Option<String> {
+    Some("none x0".to_string())
+}
+
+/// `(series, period, from)` of every `calc_metric` call, sorted.
+fn series_period_from(side: &Side) -> Vec<(String, String, String)> {
+    let mut v: Vec<(String, String, String)> = metric_calls(side)
+        .iter()
+        .map(|m| (m[0].clone(), m[4].clone(), m[2].clone()))
+        .collect();
+    v.sort();
+    v
+}
+
+/// What `calc_metric` is asked for by a [`late_case`] synced at `now` when its time series
+/// start at `late` (`None`: no late data): the hourly series from there, the daily and the
+/// weekly one only when their boundary lies between that start and now (their markers say
+/// "computed"), the hourly histogram from `now`, the daily histogram never.
+fn late_expected(now: DateTime<Utc>, late: Option<DateTime<Utc>>) -> Vec<(String, String, String)> {
+    let start = late.unwrap_or(now);
+    let row = |series: &str, period: &str, from: DateTime<Utc>| {
+        (series.to_string(), period.to_string(), late_ymdh(from))
+    };
+    let mut v = vec![row("events_h", "h", start), row("hist", "h", now)];
+    if day_start(start) < day_start(now) {
+        v.push(row("daily", "d", start));
+    }
+    if week_start(start) < week_start(now) {
+        v.push(row("weekly", "w", start));
+    }
+    v.sort();
+    v
+}
+
+fn late_lines(side: &Side) -> Vec<String> {
+    stdout_lines(side)
+        .into_iter()
+        .filter(|l| l.starts_with("Late data: "))
+        .collect()
+}
+
+fn late_detected(hours: usize, oldest: DateTime<Utc>) -> String {
+    format!(
+        "Late data: {hours} already calculated hour(s) got new events or commits in this sync, the oldest is {}",
+        late_ymdh(oldest)
+    )
+}
+
+fn late_moved(late: DateTime<Utc>, now: DateTime<Utc>) -> String {
+    format!(
+        "Late data: time series are calculated from {} instead of {}",
+        late_ymdh(late),
+        late_ymdh(now)
+    )
+}
+
+#[test]
+fn late_events_and_commits_move_the_time_series_start() {
+    if no_psql() {
+        return;
+    }
+    // Every tool of the sync changes hours whose time series are already calculated: the
+    // oldest changed hour becomes the start of the time series (not of the histograms)
+    let now = hour_start(now_wall());
+    let at = |hours: i64, minutes: i64| now - Dur::hours(hours) + Dur::minutes(minutes);
+    let case = late_case("latemove", now)
+        // what the hours held when their time series were calculated
+        .sql(&event_at(1, at(30, 1)))
+        .sql(&event_at(2, at(20, 30)))
+        .sql(&commit_at("old", at(40, 0)))
+        // gha2db: an OpenDigger hour published late brings two events of one earlier hour
+        // (and one of the current hour, which is calculated anyway)
+        .script(
+            "gha2db",
+            adds(&[
+                event_at(10, at(12, 5)),
+                event_at(11, at(12, 40)),
+                event_at(12, at(0, 10)),
+            ]),
+        )
+        // get_repos: a commit of an earlier hour
+        .script("get_repos", adds(&[commit_at("new", at(5, 0))]))
+        // ghapi2db: a restored event, the oldest hour of all
+        .script("ghapi2db", adds(&[event_at(13, at(30, 20))]))
+        // reconcile_dbs: an emptied synthetic event is removed
+        .script(
+            "reconcile_dbs",
+            adds(&["delete from gha_events where id = 2".to_string()]),
+        );
+    let side = both(&case).unwrap();
+    assert_eq!(side.out.code(), 0, "{}", side.out.stderr_str());
+    let late = at(30, 0);
+    assert_eq!(series_period_from(&side), late_expected(now, Some(late)));
+    // 30 hours back is another day: the daily point is calculated again although its marker
+    // says "computed", the daily histogram is not
+    let got = series_period_from(&side);
+    assert!(
+        got.contains(&("daily".to_string(), "d".to_string(), late_ymdh(late))),
+        "{got:?}"
+    );
+    assert!(!got.iter().any(|m| m.0 == "histd"), "{got:?}");
+    // detected right after the tools, applied when the metrics start
+    let out = stdout_lines(&side);
+    let pos = |line: &str| {
+        out.iter()
+            .position(|l| l == line)
+            .unwrap_or_else(|| panic!("{line}\n{out:?}"))
+    };
+    let detected = pos(&late_detected(4, late));
+    assert!(pos("Update structure") < detected, "{out:?}");
+    assert!(
+        out[detected + 1].starts_with(&format!("TS range: {} - ", late_ymdh(now))),
+        "{out:?}"
+    );
+    assert_eq!(pos(&late_moved(late, now)), detected + 2, "{out:?}");
+    assert!(out.contains(&"Sync success".to_string()), "{out:?}");
+    // all time series are calculated from the late hour: nothing is left to remember
+    assert_eq!(side.probe, late_none());
+}
+
+#[test]
+fn late_commit_alone_is_late_data() {
+    if no_psql() {
+        return;
+    }
+    let now = hour_start(now_wall());
+    let late = now - Dur::hours(3);
+    let case = late_case("latecommit", now).sql(&event_at(1, late)).script(
+        "get_repos",
+        adds(&[commit_at("c1", late + Dur::minutes(59))]),
+    );
+    let side = both(&case).unwrap();
+    assert_eq!(side.out.code(), 0, "{}", side.out.stderr_str());
+    assert_eq!(
+        late_lines(&side),
+        [late_detected(1, late), late_moved(late, now)]
+    );
+    assert_eq!(series_period_from(&side), late_expected(now, Some(late)));
+    assert_eq!(side.probe, late_none());
+}
+
+#[test]
+fn late_data_is_looked_for_in_the_last_hours_only() {
+    if no_psql() {
+        return;
+    }
+    let now = hour_start(now_wall());
+    let at = |hours: i64, minutes: i64| now - Dur::hours(hours) + Dur::minutes(minutes);
+    // 48 hours by default: the first hour of the window counts, the one before does not, the
+    // newest calculated hour and the hours after it are calculated anyway
+    let case = late_case("latewin48", now).script(
+        "gha2db",
+        adds(&[
+            event_at(1, at(48, 0)),
+            event_at(2, at(49, 59)),
+            event_at(3, at(0, 0)),
+            event_at(4, at(-1, 0)),
+        ]),
+    );
+    let side = both(&case).unwrap();
+    assert_eq!(side.out.code(), 0, "{}", side.out.stderr_str());
+    assert_eq!(
+        late_lines(&side),
+        [late_detected(1, at(48, 0)), late_moved(at(48, 0), now)]
+    );
+    assert_eq!(
+        series_period_from(&side),
+        late_expected(now, Some(at(48, 0)))
+    );
+    assert_eq!(side.probe, late_none());
+
+    // GHA2DB_LATE_DATA_HOURS=24: nothing older than that is late data
+    let case = late_case("latewin24", now)
+        .env("GHA2DB_LATE_DATA_HOURS", "24")
+        .script(
+            "gha2db",
+            adds(&[
+                event_at(1, at(30, 0)),
+                event_at(2, at(25, 59)),
+                event_at(3, at(0, 0)),
+            ]),
+        )
+        .script("get_repos", adds(&[commit_at("c1", at(25, 0))]));
+    let side = both(&case).unwrap();
+    assert_eq!(side.out.code(), 0, "{}", side.out.stderr_str());
+    assert_eq!(late_lines(&side), Vec::<String>::new());
+    assert_eq!(series_period_from(&side), late_expected(now, None));
+    assert_eq!(side.probe, late_none());
+
+    // ... and its first hour is
+    let case = late_case("latewin24in", now)
+        .env("GHA2DB_LATE_DATA_HOURS", "24")
+        .script(
+            "ghapi2db",
+            adds(&[event_at(1, at(30, 0)), event_at(2, at(24, 0))]),
+        );
+    let side = both(&case).unwrap();
+    assert_eq!(side.out.code(), 0, "{}", side.out.stderr_str());
+    assert_eq!(
+        late_lines(&side),
+        [late_detected(1, at(24, 0)), late_moved(at(24, 0), now)]
+    );
+    assert_eq!(
+        series_period_from(&side),
+        late_expected(now, Some(at(24, 0)))
+    );
+    assert_eq!(side.probe, late_none());
+}
+
+#[test]
+fn late_data_hours_zero_switches_it_off() {
+    if no_psql() {
+        return;
+    }
+    // Nothing is counted, a marker is neither used nor removed
+    let now = hour_start(now_wall());
+    let case = late_marker(late_case("lateoff", now), now - Dur::hours(7))
+        .env("GHA2DB_LATE_DATA_HOURS", "0")
+        .script("ghapi2db", adds(&[event_at(1, now - Dur::hours(5))]));
+    let side = both(&case).unwrap();
+    assert_eq!(side.out.code(), 0, "{}", side.out.stderr_str());
+    assert_eq!(late_lines(&side), Vec::<String>::new());
+    assert_eq!(series_period_from(&side), late_expected(now, None));
+    assert_eq!(side.probe, late_left(now - Dur::hours(7), 1));
+}
+
+#[test]
+fn forced_start_date_leaves_late_data_alone() {
+    if no_psql() {
+        return;
+    }
+    // A manual run from a given date: calculated from that date, nothing counted or cleared
+    let now = hour_start(now_wall());
+    let case = late_marker(late_case("lateforce", now), now - Dur::hours(7))
+        .env("GHA2DB_STARTDT", &now.format("%Y-%m-%d %H:00").to_string())
+        .env("GHA2DB_STARTDT_FORCE", "1")
+        .script("ghapi2db", adds(&[event_at(1, now - Dur::hours(5))]));
+    let side = both(&case).unwrap();
+    assert_eq!(side.out.code(), 0, "{}", side.out.stderr_str());
+    assert_eq!(late_lines(&side), Vec::<String>::new());
+    assert_eq!(series_period_from(&side), late_expected(now, None));
+    assert_eq!(side.probe, late_left(now - Dur::hours(7), 1));
+}
+
+#[test]
+fn marker_left_by_an_earlier_sync_is_used_and_cleared() {
+    // A sync that found late data and failed before its metrics were calculated left the
+    // marker: the next one starts there although its own tools add nothing
+    let now = hour_start(now_wall());
+    let late = now - Dur::hours(20);
+    let case = late_marker(
+        late_marker(late_case("latemarker", now), now - Dur::hours(8)),
+        late,
+    );
+    let side = both(&case).unwrap();
+    assert_eq!(side.out.code(), 0, "{}", side.out.stderr_str());
+    assert_eq!(late_lines(&side), [late_moved(late, now)]);
+    assert_eq!(series_period_from(&side), late_expected(now, Some(late)));
+    assert_eq!(side.probe, late_none());
+
+    // a marker older than GHA2DB_LATE_DATA_HOURS: that many hours back, not more
+    let limit = now - Dur::hours(48);
+    let case = late_marker(late_case("latelimit", now), now - Dur::hours(100));
+    let side = both(&case).unwrap();
+    assert_eq!(side.out.code(), 0, "{}", side.out.stderr_str());
+    assert_eq!(late_lines(&side), [late_moved(limit, now)]);
+    assert_eq!(series_period_from(&side), late_expected(now, Some(limit)));
+    assert_eq!(side.probe, late_none());
+    let case = late_marker(late_case("latelimit12", now), now - Dur::hours(100))
+        .env("GHA2DB_LATE_DATA_HOURS", "12");
+    let side = both(&case).unwrap();
+    let limit = now - Dur::hours(12);
+    assert_eq!(late_lines(&side), [late_moved(limit, now)]);
+    assert_eq!(series_period_from(&side), late_expected(now, Some(limit)));
+    assert_eq!(side.probe, late_none());
+
+    // a marker that is not before the newest calculated hour changes nothing and is removed
+    let case = late_marker(late_case("latenewer", now), now);
+    let side = both(&case).unwrap();
+    assert_eq!(side.out.code(), 0, "{}", side.out.stderr_str());
+    assert_eq!(late_lines(&side), Vec::<String>::new());
+    assert_eq!(series_period_from(&side), late_expected(now, None));
+    assert_eq!(side.probe, late_none());
+}
+
+#[test]
+fn fatal_metric_failure_keeps_the_marker() {
+    if no_psql() {
+        return;
+    }
+    // The sync dies in the metrics: the late hour stays remembered for the next one
+    let now = hour_start(now_wall());
+    let late = now - Dur::hours(10);
+    let case = late_case("latefatal", now)
+        .script("ghapi2db", adds(&[event_at(1, late + Dur::minutes(30))]))
+        .script("calc_metric", r#"case "$2" in *events*) exit 1;; esac"#);
+    let side = both(&case).unwrap();
+    assert_eq!(side.out.code(), 2);
+    assert_eq!(
+        late_lines(&side),
+        [late_detected(1, late), late_moved(late, now)]
+    );
+    assert_eq!(
+        series_period_from(&side),
+        [("events_h".to_string(), "h".to_string(), late_ymdh(late))]
+    );
+    assert_eq!(side.probe, late_left(late, 1));
+}
+
+#[test]
+fn allowed_metric_failure_keeps_the_marker() {
+    if no_psql() {
+        return;
+    }
+    // A time series that was allowed to fail is not calculated from the late hour: the hour
+    // stays remembered. A failed histogram does not matter (histograms do not use it).
+    let now = hour_start(now_wall());
+    let late = now - Dur::hours(10);
+    let yaml = |histogram: bool| {
+        format!(
+            r#"---
+metrics:
+  - name: Events hourly
+    series_name_or_func: events_h
+    sql: events
+    periods: h
+  - name: Fragile
+    series_name_or_func: fragile
+    sql: fragile
+    periods: h
+    histogram: {histogram}
+    allow_fail: true
+"#
+        )
+    };
+    let case = |name: &'static str, histogram: bool| {
+        late_case(name, now)
+            .metrics(&yaml(histogram))
+            .script("ghapi2db", adds(&[event_at(1, late)]))
+            .script("calc_metric", r#"case "$2" in *fragile*) exit 1;; esac"#)
+    };
+    let side = both(&case("lateallow", false)).unwrap();
+    assert_eq!(side.out.code(), 0, "{}", side.out.stderr_str());
+    let out = stdout_lines(&side);
+    assert!(
+        out.iter()
+            .any(|l| l.starts_with("WARNING: {Name:Fragile Periods:h ")
+                && l.ends_with(" failed: exit status 1")),
+        "{out:?}"
+    );
+    assert!(out.contains(&"Sync success".to_string()), "{out:?}");
+    assert_eq!(
+        series_period_from(&side),
+        [
+            ("events_h".to_string(), "h".to_string(), late_ymdh(late)),
+            ("fragile".to_string(), "h".to_string(), late_ymdh(late)),
+        ]
+    );
+    assert_eq!(side.probe, late_left(late, 1));
+
+    let side = both(&case("lateallowhist", true)).unwrap();
+    assert_eq!(side.out.code(), 0, "{}", side.out.stderr_str());
+    assert_eq!(
+        series_period_from(&side),
+        [
+            ("events_h".to_string(), "h".to_string(), late_ymdh(late)),
+            ("fragile".to_string(), "h".to_string(), late_ymdh(now)),
+        ]
+    );
+    assert_eq!(side.probe, late_none());
+}
+
+#[test]
+fn partial_metric_runs_keep_the_marker() {
+    // GHA2DB_ONLY_METRICS / GHA2DB_SKIP_METRICS: the selected time series start at the late
+    // hour, the others were not calculated, so the hour stays remembered
+    let now = hour_start(now_wall());
+    let late = now - Dur::hours(20);
+    let case = late_marker(late_case("lateonly", now), late).env("GHA2DB_ONLY_METRICS", "events");
+    let side = both(&case).unwrap();
+    assert_eq!(side.out.code(), 0, "{}", side.out.stderr_str());
+    assert_eq!(late_lines(&side), [late_moved(late, now)]);
+    assert_eq!(
+        series_period_from(&side),
+        [("events_h".to_string(), "h".to_string(), late_ymdh(late))]
+    );
+    assert_eq!(side.probe, late_left(late, 1));
+
+    let case = late_marker(late_case("lateskipm", now), late).env("GHA2DB_SKIP_METRICS", "events");
+    let side = both(&case).unwrap();
+    assert_eq!(side.out.code(), 0, "{}", side.out.stderr_str());
+    let mut expected = late_expected(now, Some(late));
+    expected.retain(|m| m.0 != "events_h");
+    assert_eq!(series_period_from(&side), expected);
+    assert_eq!(side.probe, late_left(late, 1));
+}
+
+#[test]
+fn reset_tsdb_clears_the_marker_without_using_it() {
+    // Everything is calculated from the start date anyway
+    let now = hour_start(now_wall());
+    let case = late_marker(late_case("latereset", now), now - Dur::hours(20))
+        .env("GHA2DB_RESETTSDB", "1")
+        // two histograms run in parallel
+        .sorted();
+    let side = both(&case).unwrap();
+    assert_eq!(side.out.code(), 0, "{}", side.out.stderr_str());
+    assert_eq!(late_lines(&side), Vec::<String>::new());
+    let got = series_period_from(&side);
+    assert_eq!(got.len(), 5, "{got:?}");
+    assert!(got.iter().all(|m| m.2 == "2012-07-01 0"), "{got:?}");
+    assert_eq!(side.probe, late_none());
+}
+
+#[test]
+fn forced_periods_leave_the_marker_alone() {
+    if no_psql() {
+        return;
+    }
+    // GHA2DB_FORCE_PERIODS: exactly the listed periods from the newest calculated hour; late
+    // data found by this sync is still remembered for the next regular one
+    let now = hour_start(now_wall());
+    let case = late_marker(late_case("lateperiods", now), now - Dur::hours(20))
+        .env("GHA2DB_FORCE_PERIODS", "h:f")
+        .script("ghapi2db", adds(&[event_at(1, now - Dur::hours(10))]));
+    let side = both(&case).unwrap();
+    assert_eq!(side.out.code(), 0, "{}", side.out.stderr_str());
+    assert_eq!(late_lines(&side), [late_detected(1, now - Dur::hours(10))]);
+    assert_eq!(
+        series_period_from(&side),
+        [("events_h".to_string(), "h".to_string(), late_ymdh(now))]
+    );
+    assert_eq!(side.probe, late_left(now - Dur::hours(20), 2));
+}
+
+#[test]
+fn skip_pdb_uses_the_marker_without_counting() {
+    // Metrics only (no tool runs): nothing to count, a marker is honoured and cleared
+    let now = hour_start(now_wall());
+    let late = now - Dur::hours(20);
+    let case = late_marker(late_case("lateskippdb", now), late)
+        .sql(&event_at(1, late))
+        .env("GHA2DB_SKIPPDB", "1");
+    let side = both(&case).unwrap();
+    assert_eq!(side.out.code(), 0, "{}", side.out.stderr_str());
+    assert_eq!(late_lines(&side), [late_moved(late, now)]);
+    assert_eq!(series_period_from(&side), late_expected(now, Some(late)));
+    assert_eq!(side.probe, late_none());
+}
+
+#[test]
+fn late_start_respects_start_from_and_last_hours() {
+    // `start_from` and `last_hours` limit the late start like they limit the regular one
+    let now = hour_start(now_wall());
+    let late = now - Dur::hours(30);
+    let yaml = format!(
+        r#"---
+metrics:
+  - name: Events hourly
+    series_name_or_func: events_h
+    sql: events
+    periods: h
+  - name: From later
+    series_name_or_func: later
+    sql: later
+    periods: h
+    start_from: {}
+  - name: From earlier
+    series_name_or_func: earlier
+    sql: earlier
+    periods: h
+    start_from: {}
+  - name: Last hours
+    series_name_or_func: last
+    sql: last
+    periods: h
+    last_hours: 5
+"#,
+        (now - Dur::hours(10)).format("%Y-%m-%dT%H:%M:%SZ"),
+        (now - Dur::hours(40)).format("%Y-%m-%dT%H:%M:%SZ"),
+    );
+    for (name, debug) in [("latestart", false), ("latestartdbg", true)] {
+        let mut case = late_marker(late_case(name, now), late).metrics(&yaml);
+        if debug {
+            case = case.env("GHA2DB_DEBUG", "1");
+        }
+        let side = both(&case).unwrap();
+        assert_eq!(side.out.code(), 0, "{}", side.out.stderr_str());
+        let last = devstatscode::time::to_ymdh_date((Local::now() - Dur::hours(5)).fixed_offset());
+        assert_eq!(
+            series_period_from(&side),
+            [
+                ("earlier".to_string(), "h".to_string(), late_ymdh(late)),
+                ("events_h".to_string(), "h".to_string(), late_ymdh(late)),
+                ("last".to_string(), "h".to_string(), last),
+                (
+                    "later".to_string(),
+                    "h".to_string(),
+                    late_ymdh(now - Dur::hours(10))
+                ),
+            ]
+        );
+        assert_eq!(side.probe, late_none());
+    }
+}
+
+#[test]
+fn late_data_queries_print_alike() {
+    if no_psql() {
+        return;
+    }
+    // GHA2DB_QOUT prints every query with its arguments: both programs print the counts, the
+    // marker and its removal the same way. Only those lines are compared (and pinned) here:
+    // other queries of the sync carry `time.Now()` arguments the two languages render differently.
+    let now = hour_start(now_wall());
+    let late = now - Dur::hours(10);
+    let case = late_case("lateqout", now)
+        .env("GHA2DB_QOUT", "1")
+        .script("ghapi2db", adds(&[event_at(1, late)]));
+    let late_queries = |side: &Side| -> Vec<String> {
+        let lines = stdout_lines(side);
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < lines.len() {
+            let line = &lines[i];
+            let args = lines.get(i + 1).map(String::as_str).unwrap_or("");
+            let query = line.contains(" from gha_events where created_at >= ")
+                || line.contains(" from gha_commits where dup_created_at >= ")
+                || line.starts_with("insert into gha_computed(metric, dt) ")
+                || line == "select min(dt) from gha_computed where metric = $1"
+                || line == "delete from gha_computed where metric = $1"
+                || (line == "select to_regclass($1)"
+                    && ["[1:gha_events ]", "[1:gha_commits ]", "[1:gha_computed ]"]
+                        .contains(&args));
+            if query {
+                out.push(format!("{line} {args}"));
+                i += 2;
+                continue;
+            }
+            if line.starts_with("Late data: ") {
+                out.push(line.clone());
+            }
+            i += 1;
+        }
+        out
+    };
+    let _shared = LOGS_LOCK.read().unwrap_or_else(|e| e.into_inner());
+    let Some(rust) = run_side(&rust_bin(), &case, "rs") else {
+        return;
+    };
+    assert_eq!(rust.out.code(), 0, "{}", rust.out.stderr_str());
+    let window = format!("[1:{} 2:{} ]", ts(now - Dur::hours(48)), ts(now));
+    let counts = [
+        "select to_regclass($1) [1:gha_events ]".to_string(),
+        "select to_regclass($1) [1:gha_commits ]".to_string(),
+        "select to_regclass($1) [1:gha_computed ]".to_string(),
+        format!("select date_trunc('hour', created_at), count(*) from gha_events where created_at >= $1 and created_at < $2 group by 1 {window}"),
+        format!("select date_trunc('hour', dup_created_at), count(*) from gha_commits where dup_created_at >= $1 and dup_created_at < $2 group by 1 {window}"),
+    ];
+    let mut expected: Vec<String> = Vec::new();
+    // before the tools and after them
+    expected.extend(counts.iter().cloned());
+    expected.extend(counts.iter().cloned());
+    expected.extend([
+        late_detected(1, late),
+        format!(
+            "insert into gha_computed(metric, dt) values($1, $2) on conflict do nothing [1:late_data 2:{} ]",
+            ts(late)
+        ),
+        "select to_regclass($1) [1:gha_computed ]".to_string(),
+        "select min(dt) from gha_computed where metric = $1 [1:late_data ]".to_string(),
+        late_moved(late, now),
+        "delete from gha_computed where metric = $1 [1:late_data ]".to_string(),
+    ]);
+    assert_eq!(late_queries(&rust), expected, "{}", rust.stdout());
+    assert_eq!(rust.probe, late_none());
+    if let Some(go_path) = go_bin() {
+        let go = run_side(&go_path, &case, "go").unwrap();
+        assert_eq!(go.out.code(), 0, "{}", go.out.stderr_str());
+        assert_eq!(late_queries(&go), expected, "{}", go.stdout());
+        assert_eq!(go.probe, rust.probe);
+    }
+}
+
+#[test]
+fn late_data_failures_are_reported_and_ignored() {
+    // Nothing of the late data handling can stop a sync: a failed statement is one line
+    let now = hour_start(now_wall());
+    let late = now - Dur::hours(20);
+
+    // The hours cannot be counted (tables without the counted column): reported once, the sync
+    // goes on, a marker left by an earlier sync is still used and cleared
+    for (name, ddl, column) in [
+        (
+            "latebadevents",
+            "alter table gha_events rename column created_at to made_at",
+            "created_at",
+        ),
+        (
+            "latebadcommits",
+            "alter table gha_commits rename column dup_created_at to made_at",
+            "dup_created_at",
+        ),
+    ] {
+        let case = late_marker(late_case(name, now), late).sql(ddl);
+        let side = both(&case).unwrap();
+        assert_eq!(side.out.code(), 0, "{}", side.out.stderr_str());
+        assert_eq!(
+            late_lines(&side),
+            [
+                format!("Late data: error counting the hours: pq: column \"{column}\" does not exist, time series are calculated as before"),
+                late_moved(late, now),
+            ]
+        );
+        assert_eq!(series_period_from(&side), late_expected(now, Some(late)));
+        assert_eq!(side.probe, late_none());
+    }
+
+    // The marker cannot be removed: reported, the next sync uses it again
+    let case = late_marker(late_case("latenodelete", now), late)
+        .sql("create function no_delete() returns trigger language plpgsql as $$ begin raise exception 'markers are kept'; end $$")
+        .sql("create trigger no_delete before delete on gha_computed for each row when (old.metric = 'late_data') execute function no_delete()");
+    let side = both(&case).unwrap();
+    assert_eq!(side.out.code(), 0, "{}", side.out.stderr_str());
+    assert_eq!(
+        late_lines(&side),
+        [
+            late_moved(late, now),
+            "Late data: error clearing the remembered hour: pq: markers are kept, time series are calculated from it again".to_string(),
+        ]
+    );
+    assert_eq!(series_period_from(&side), late_expected(now, Some(late)));
+    assert!(stdout_lines(&side).contains(&"Sync success".to_string()));
+    assert_eq!(side.probe, late_left(late, 1));
+
+    // The late hour cannot be remembered: reported, the time series are calculated as before
+    if no_psql() {
+        return;
+    }
+    let case = late_case("latenoinsert", now)
+        .sql("alter table gha_computed add constraint no_late check (metric <> 'late_data')")
+        .script("ghapi2db", adds(&[event_at(1, late)]));
+    let side = both(&case).unwrap();
+    assert_eq!(side.out.code(), 0, "{}", side.out.stderr_str());
+    assert_eq!(
+        late_lines(&side),
+        [
+            late_detected(1, late),
+            "Late data: error remembering the hour: pq: new row for relation \"gha_computed\" violates check constraint \"no_late\", time series are calculated as before".to_string(),
+        ]
+    );
+    assert_eq!(series_period_from(&side), late_expected(now, None));
+    assert!(stdout_lines(&side).contains(&"Sync success".to_string()));
+    assert_eq!(side.probe, late_none());
 }
