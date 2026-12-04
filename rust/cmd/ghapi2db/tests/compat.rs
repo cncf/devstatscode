@@ -2667,6 +2667,9 @@ fn events_server_errors_exhaust_retries() {
             "Error: GetRateLimit call failed 2 times while getting events, aborting",
         );
         s.expect_line(0, "GH Repo Events/PRs API calls: 2");
+        // not a clean run: the lost call is named and the exit status is 3
+        s.expect_line(0, &lost_calls(1, "org/repo issue events"));
+        assert_eq!(s.code(0), Some(3));
     });
 }
 
@@ -2696,7 +2699,10 @@ fn events_server_errors_fatal_when_asked() {
 }
 
 #[test]
-fn events_unknown_error_exits_zero() {
+fn events_server_error_no_longer_exits_zero() {
+    // A 500 (like a 503 or 504) used to end the whole tool at once with status 0
+    // ("... non fatal, exiting 0 status"): every other repository and pass was lost without a
+    // trace. It is tried again like a 502 and, when that does not help, reported.
     let sides = check(Case::new("ev_500", Pass::Events).setup(|gh| {
         gh.get(
             &events_path(REPO),
@@ -2704,12 +2710,19 @@ fn events_unknown_error_exits_zero() {
         );
     }));
     both(&sides, |s| {
-        assert_eq!(s.code(0), Some(0));
+        assert_eq!(
+            s.count_prefix(0, "Server Error (Issues.ListRepositoryEvents) for "),
+            2
+        );
+        s.expect_no_prefix(0, "<bin> error: ");
         s.expect_line(
             0,
-            "<bin> error: *github.ErrorResponse:GET <api>/repos/org/repo/issues/events?per_page=100: 500 Internal Server Error [], non fatal, exiting 0 status",
+            "Error: GetRateLimit call failed 2 times while getting events, aborting",
         );
-        s.expect_no_prefix(0, "GH Repo Events/PRs API calls: ");
+        // the pass runs to its end
+        s.expect_line(0, "GH Repo Events/PRs API calls: 2");
+        s.expect_line(0, &lost_calls(1, "org/repo issue events"));
+        assert_eq!(s.code(0), Some(3));
     });
 }
 
@@ -3087,7 +3100,8 @@ fn events_pr_fetch_errors() {
         );
         assert_eq!(s.count("select count(*) from gha_pull_requests"), 0);
     });
-    // a server error is still retried and then the repository is given up
+    // a server error is retried; when that does not help the pull request is left out, the
+    // repository's events (this one included) are kept and the run does not end with status 0
     let sides = check(Case::new("ev_pr_502", Pass::Events).setup(move |gh| {
         gh.get_ok(
             &events_path(REPO),
@@ -3112,12 +3126,19 @@ fn events_pr_fetch_errors() {
             ),
             2
         );
-        s.expect_line(
-            0,
-            "Error: GetRateLimit call failed 2 times while getting PR, aborting",
+        s.expect_no_prefix(0, "Error: GetRateLimit call failed");
+        assert_eq!(
+            s.count_prefix(
+                0,
+                "Error: getting the PR failed 2 times, its events are kept: {Repo: org/repo, Number: 2, IssueID: 7002, "
+            ),
+            1
         );
         s.expect_line(0, "GH Repo Events/PRs API calls: 3");
         assert_eq!(s.count("select count(*) from gha_issues"), 1);
+        assert_eq!(s.count("select count(*) from gha_pull_requests"), 0);
+        s.expect_line(0, &lost_calls(1, "org/repo pull request 2"));
+        assert_eq!(s.code(0), Some(3));
     });
 }
 
@@ -3975,6 +3996,8 @@ fn commits_error_paths() {
             "Error: GetRateLimit call failed 2 times while getting events, aborting",
         );
         s.expect_line(0, "GH Commits API calls: 2");
+        s.expect_line(0, &lost_calls(1, "org/repo commits"));
+        assert_eq!(s.code(0), Some(3));
     });
     let sides = check(
         Case::new("cm_limit", Pass::Commits)
@@ -4542,7 +4565,16 @@ fn restore_api_error_paths() {
             0,
             "ghapi2db comments restore: processing 7 repos, recent date: <recent>",
         );
-        s.expect_line(0, "org/r500 issue comments: status 500, skipping");
+        // a server error and a dropped connection are tried again, then given up and reported
+        s.expect_line(0, "org/r500 issue comments: status 500, retry 1/2");
+        s.expect_line(0, "org/r500 issue comments: status 500, retry 2/2");
+        s.expect_line(0, "org/r500 issue comments: giving up after 2 retries");
+        s.expect_line(0, "org/gone issue comments: giving up after 2 retries");
+        s.expect_line(
+            0,
+            &lost_calls(2, "org/gone issue comments; org/r500 issue comments"),
+        );
+        assert_eq!(s.code(0), Some(3));
         s.expect_line(
             0,
             "org/abuse issue comments: abuse detected, waiting <dur>, retry 1/2",
@@ -4649,6 +4681,9 @@ fn restore_plain_403_gives_up_after_retries() {
             0,
             "ghapi2db comments restore: processed 1 repos, 2 pages, checked 0, restored 0",
         );
+        // a 403 on every try is not a lost call (GitHub does not serve the repository)
+        s.expect_no_prefix(0, "ghapi2db: ");
+        assert_eq!(s.code(0), Some(0));
     });
 }
 
@@ -5735,7 +5770,15 @@ fn restore_unreachable_api() {
             0,
             "ghapi2db comments restore: processed 1 repos, 0 pages, checked 0, restored 0",
         );
-        assert_eq!(s.code(0), Some(0));
+        // every call was tried twice and given up: the run says what it lost and ends with status 3
+        s.expect_line(
+            0,
+            &lost_calls(
+                4,
+                "org/repo commit comments; org/repo commit comments last page; org/repo issue comments; org/repo review comments",
+            ),
+        );
+        assert_eq!(s.code(0), Some(3));
     });
 }
 
@@ -12054,5 +12097,458 @@ fn rename_without_archived_events_uses_the_current_name() {
             ),
             rows(&[&["neworg/art", "78", "510"]])
         );
+    });
+}
+
+// ---------------------------------------------------------------------------
+// GitHub API failures: tried again, reported, never a silent exit with status 0
+// ---------------------------------------------------------------------------
+
+/// The final line of a run that lost GitHub API calls.
+fn lost_calls(n: usize, what: &str) -> String {
+    format!(
+        "ghapi2db: {n} GitHub API call(s) failed after all retries, the data may be incomplete: {what}"
+    )
+}
+
+/// How many lines start with `prefix` and end with `suffix`.
+fn count_lines(s: &Side, prefix: &str, suffix: &str) -> usize {
+    s.lines(0)
+        .iter()
+        .filter(|l| l.starts_with(prefix) && l.ends_with(suffix))
+        .count()
+}
+
+#[test]
+fn events_503_recovers_on_the_next_try() {
+    // The provisioning of 2026-12-04: GitHub answered 503 once in the middle of the events pass
+    // (`pulls/195`), the tool ended with status 0 and the whole history of issue events was lost
+    let pr = IssueSpec::new(7002, 2).pr();
+    let pr_b = pr.clone();
+    let sides = check(
+        Case::new("ev_503_ok", Pass::Events)
+            .env("GHA2DB_MAX_GHAPI_WAIT", "0")
+            .setup(move |gh| {
+                gh.get(
+                    &events_path(REPO),
+                    vec![
+                        Scripted::error(503, "Service Unavailable"),
+                        Scripted::ok(&json!([issue_event(
+                            5002,
+                            Some("closed"),
+                            (11, "alice"),
+                            "2020-05-01T10:00:00Z",
+                            Some(&pr)
+                        )])),
+                    ],
+                );
+                gh.get(
+                    &pr_path(REPO, 2),
+                    vec![
+                        Scripted::error(504, "We couldn't respond to your request in time"),
+                        Scripted::ok(&pr_json(&pr_b)),
+                    ],
+                );
+            }),
+    );
+    both(&sides, |s| {
+        assert_eq!(
+            s.count_prefix(0, "Server Error (Issues.ListRepositoryEvents) for "),
+            1
+        );
+        assert_eq!(
+            count_lines(
+                s,
+                "Recovered (Issues.ListRepositoryEvents) for {Repo: org/repo, ",
+                " after 1 retries"
+            ),
+            1
+        );
+        assert_eq!(
+            s.count_prefix(
+                0,
+                "Server Error (PullRequests.Get) for {Repo: org/repo, Number: 2, IssueID: 7002, "
+            ),
+            1
+        );
+        assert_eq!(
+            count_lines(
+                s,
+                "Recovered (PullRequests.Get) for {Repo: org/repo, Number: 2, IssueID: 7002, ",
+                " after 1 retries"
+            ),
+            1
+        );
+        s.expect_line(0, "GH Repo Events/PRs API calls: 4");
+        // nothing is missing and the run is a clean one
+        assert_eq!(s.count("select count(*) from gha_issues"), 1);
+        assert_eq!(s.count("select count(*) from gha_pull_requests"), 1);
+        s.expect_no_prefix(0, "Error: ");
+        s.expect_no_prefix(0, "ghapi2db: ");
+        assert_eq!(s.code(0), Some(0));
+    });
+}
+
+#[test]
+fn events_pr_failure_keeps_the_other_events() {
+    // A pull request that cannot be read after all retries used to end its repository: the
+    // events after it (and all the older pages) were lost. Now only that pull request is left
+    // out, the run says so and ends with status 3.
+    let pr2 = IssueSpec::new(7002, 2).pr();
+    let issue3 = IssueSpec::new(7003, 3);
+    let pr4 = IssueSpec::new(7004, 4).pr();
+    let pr4_b = pr4.clone();
+    let sides = check(
+        Case::new("ev_pr_lost", Pass::Events)
+            .env("GHA2DB_MAX_GHAPI_WAIT", "0")
+            .setup(move |gh| {
+                gh.get_ok(
+                    &events_path(REPO),
+                    &json!([
+                        issue_event(
+                            5002,
+                            Some("closed"),
+                            (11, "alice"),
+                            "2020-05-01T10:00:00Z",
+                            Some(&pr2)
+                        ),
+                        issue_event(
+                            5003,
+                            Some("labeled"),
+                            (11, "alice"),
+                            "2020-05-01T09:00:00Z",
+                            Some(&issue3)
+                        ),
+                        issue_event(
+                            5004,
+                            Some("closed"),
+                            (11, "alice"),
+                            "2020-05-01T08:00:00Z",
+                            Some(&pr4)
+                        ),
+                    ]),
+                );
+                gh.get(
+                    &pr_path(REPO, 2),
+                    vec![Scripted::error(503, "Service Unavailable")],
+                );
+                gh.get_ok(&pr_path(REPO, 4), &pr_json(&pr4_b));
+            }),
+    );
+    both(&sides, |s| {
+        assert_eq!(
+            s.count_prefix(
+                0,
+                "Error: getting the PR failed 2 times, its events are kept: {Repo: org/repo, Number: 2, IssueID: 7002, "
+            ),
+            1
+        );
+        s.expect_no_prefix(0, "Error: GetRateLimit call failed");
+        // events 1 + pull request 2 twice + pull request 4 once
+        s.expect_line(0, "GH Repo Events/PRs API calls: 4");
+        assert_eq!(
+            s.column("select id::text from gha_issues order by id"),
+            vec!["7002".to_string(), "7003".to_string(), "7004".to_string()]
+        );
+        assert_eq!(
+            s.column("select number::text from gha_pull_requests order by number"),
+            vec!["4".to_string()]
+        );
+        s.expect_line(0, &lost_calls(1, "org/repo pull request 2"));
+        assert_eq!(s.code(0), Some(3));
+    });
+}
+
+#[test]
+fn events_one_repository_fails_the_others_are_synced() {
+    let issue = IssueSpec::new(7003, 3);
+    let sides = check(
+        Case::new("ev_other_repo", Pass::Events)
+            .env("GHA2DB_MAX_GHAPI_WAIT", "0")
+            .seed(&seed_event(
+                1100,
+                "PushEvent",
+                "org/bad",
+                700,
+                (11, "alice"),
+                "2020-02-02T10:00:00Z",
+            ))
+            .setup(move |gh| {
+                gh.get(
+                    &events_path("org/bad"),
+                    vec![Scripted::error(503, "Service Unavailable")],
+                );
+                gh.get_ok(
+                    &events_path(REPO),
+                    &json!([issue_event(
+                        5003,
+                        Some("labeled"),
+                        (11, "alice"),
+                        "2020-05-01T09:00:00Z",
+                        Some(&issue)
+                    )]),
+                );
+            }),
+    );
+    both(&sides, |s| {
+        s.expect_line(0, "ghapi2db.go: Processing 2 repos - GHAPI Events part");
+        assert_eq!(
+            s.count_prefix(
+                0,
+                "Server Error (Issues.ListRepositoryEvents) for {Repo: org/bad, "
+            ),
+            2
+        );
+        assert_eq!(
+            s.count_prefix(
+                0,
+                "Error: GetRateLimit call failed 2 times while getting events, aborting"
+            ),
+            1
+        );
+        // the other repository is synced
+        assert_eq!(
+            s.column("select id::text from gha_issues order by id"),
+            vec!["7003".to_string()]
+        );
+        s.expect_line(0, &lost_calls(1, "org/bad issue events"));
+        assert_eq!(s.code(0), Some(3));
+    });
+}
+
+#[test]
+fn events_transport_and_unknown_errors_are_tried_again() {
+    // no answer at all (the connection is closed on every try): tried again, then reported.
+    // (A single closed connection never reaches the tool: the HTTP clients repeat such a
+    // request themselves, and not the same number of times in Go and in Rust. The recovery
+    // after one is covered by the unit tests of both languages.)
+    let sides = check(
+        Case::new("ev_hangup", Pass::Events)
+            .env("GHA2DB_MAX_GHAPI_WAIT", "0")
+            .loose("Network error (Issues.ListRepositoryEvents) for ")
+            .setup(|gh| {
+                gh.get(&events_path(REPO), vec![Scripted::hangup()]);
+            }),
+    );
+    both(&sides, |s| {
+        assert_eq!(
+            s.count_prefix(
+                0,
+                "Network error (Issues.ListRepositoryEvents) for {Repo: org/repo, "
+            ),
+            2
+        );
+        s.expect_no_prefix(0, "<bin> error: ");
+        s.expect_line(
+            0,
+            "Error: GetRateLimit call failed 2 times while getting events, aborting",
+        );
+        s.expect_line(0, &lost_calls(1, "org/repo issue events"));
+        assert_eq!(s.code(0), Some(3));
+    });
+    // "202 Accepted, try again later" is such an error too
+    let sides = check(
+        Case::new("ev_202_ok", Pass::Events)
+            .env("GHA2DB_MAX_GHAPI_WAIT", "0")
+            .setup(|gh| {
+                gh.get(
+                    &events_path(REPO),
+                    vec![Scripted::accepted(), Scripted::ok(&json!([]))],
+                );
+            }),
+    );
+    both(&sides, |s| {
+        assert_eq!(
+            count_lines(
+                s,
+                "API error (Issues.ListRepositoryEvents) for {Repo: org/repo, ",
+                ": *github.AcceptedError:job scheduled on GitHub side; try again later"
+            ),
+            1
+        );
+        s.expect_no_prefix(0, "<bin> error: ");
+        assert_eq!(s.code(0), Some(0));
+    });
+    // an answer the tool has no rule for, on every try: reported, no exit in the middle
+    let sides = check(
+        Case::new("ev_422", Pass::Events)
+            .env("GHA2DB_MAX_GHAPI_WAIT", "0")
+            .setup(|gh| {
+                gh.get(
+                    &events_path(REPO),
+                    vec![Scripted::error(422, "Validation Failed")],
+                );
+            }),
+    );
+    both(&sides, |s| {
+        assert_eq!(
+            count_lines(
+                s,
+                "API error (Issues.ListRepositoryEvents) for {Repo: org/repo, ",
+                ": *github.ErrorResponse:GET <api>/repos/org/repo/issues/events?per_page=100: 422 Validation Failed []"
+            ),
+            2
+        );
+        s.expect_line(
+            0,
+            "Error: GetRateLimit call failed 2 times while getting events, aborting",
+        );
+        s.expect_line(0, "GH Repo Events/PRs API calls: 2");
+        s.expect_line(0, &lost_calls(1, "org/repo issue events"));
+        assert_eq!(s.code(0), Some(3));
+    });
+}
+
+#[test]
+fn commits_503_recovers_on_the_next_try() {
+    let sides = check(
+        Case::new("cm_503_ok", Pass::Commits)
+            .env("GHA2DB_MAX_GHAPI_WAIT", "0")
+            .seed(&commits_seed())
+            .setup(|gh| {
+                gh.get(
+                    &commits_path(REPO),
+                    vec![
+                        Scripted::error(503, "Service Unavailable"),
+                        Scripted::ok(&json!([])),
+                    ],
+                );
+            }),
+    );
+    both(&sides, |s| {
+        assert_eq!(
+            s.count_prefix(0, "Server Error (Repositories.ListCommits) for org/repo: "),
+            1
+        );
+        s.expect_line(
+            0,
+            "Recovered (Repositories.ListCommits) for org/repo after 1 retries",
+        );
+        s.expect_no_prefix(0, "Error: ");
+        s.expect_no_prefix(0, "ghapi2db: ");
+        assert_eq!(s.code(0), Some(0));
+    });
+}
+
+#[test]
+fn restore_503_recovers_on_the_next_try() {
+    let comment = || {
+        json!([issue_comment_json(
+            90001,
+            1,
+            (11, "alice"),
+            "2020-05-01T10:00:00Z",
+            None,
+            "after the retry"
+        )])
+    };
+    // an HTTP 503, then the page
+    let sides = check(
+        Case::new("rc_503_ok", Pass::Comments)
+            .env("GHA2DB_MAX_GHAPI_WAIT", "0")
+            .setup(move |gh| {
+                gh.get(
+                    &issue_comments_path(REPO),
+                    vec![
+                        Scripted::error(503, "Service Unavailable"),
+                        Scripted::ok(&comment()),
+                    ],
+                );
+                gh.get_ok(&review_comments_path(REPO), &json!([]));
+                gh.get_ok(&commit_comments_path(REPO), &json!([]));
+            }),
+    );
+    both(&sides, |s| {
+        s.expect_line(0, "org/repo issue comments: status 503, retry 1/2");
+        s.expect_line(0, "org/repo issue comments: recovered after 1 retries");
+        s.expect_no_prefix(0, "org/repo issue comments: giving up");
+        assert_eq!(s.count("select count(*) from gha_comments"), 1);
+        s.expect_no_prefix(0, "ghapi2db: ");
+        assert_eq!(s.code(0), Some(0));
+    });
+    // a 422 is no server error: skipped at once, as before, and no lost call
+    let sides = check(
+        Case::new("rc_422", Pass::Comments)
+            .env("GHA2DB_MAX_GHAPI_WAIT", "0")
+            .setup(|gh| {
+                gh.get(
+                    &issue_comments_path(REPO),
+                    vec![Scripted::error(422, "Validation Failed")],
+                );
+                gh.get_ok(&review_comments_path(REPO), &json!([]));
+                gh.get_ok(&commit_comments_path(REPO), &json!([]));
+            }),
+    );
+    both(&sides, |s| {
+        s.expect_line(0, "org/repo issue comments: status 422, skipping");
+        s.expect_no_prefix(0, "ghapi2db: ");
+        assert_eq!(s.code(0), Some(0));
+    });
+}
+
+#[test]
+fn a_failed_pass_does_not_stop_the_others() {
+    // The events pass loses its only repository (503 on every try): every later pass still runs
+    // (the comments pass restores a comment), the final line names what was lost, status 3
+    let sides = check(
+        Case::new("all_503", Pass::All)
+            .env("GHA2DB_MAX_GHAPI_WAIT", "0")
+            .setup(|gh| {
+                gh.get_ok(
+                    "/repos/org/repo/license",
+                    &license_json("mit", "MIT License"),
+                );
+                gh.get_ok("/repos/org/repo/languages", &json!({"Go": 10}));
+                gh.get_ok(&feed_path(REPO), &json!([]));
+                gh.get_ok(&issues_listing_path(REPO), &json!([]));
+                gh.get(
+                    &events_path(REPO),
+                    vec![Scripted::error(503, "Service Unavailable")],
+                );
+                gh.get_ok(&commits_path(REPO), &json!([]));
+                empty_restores(gh, REPO);
+                gh.get_ok(
+                    &issue_comments_path(REPO),
+                    &json!([issue_comment_json(
+                        90001,
+                        1,
+                        (11, "alice"),
+                        "2020-05-01T10:00:00Z",
+                        None,
+                        "restored after the failed pass"
+                    )]),
+                );
+                gql_route(gh, vec![Scripted::ok(&gql_page(&[], false, ""))]);
+                gh.get_ok("/repos/org/repo", &repo_json(REPO_ID, REPO, 77, [5, 2, 4]));
+            }),
+    );
+    both(&sides, |s| {
+        let lines = s.lines(0);
+        let pos = |prefix: &str| {
+            lines
+                .iter()
+                .position(|l| l.starts_with(prefix))
+                .unwrap_or_else(|| panic!("no {prefix:?} in {lines:#?}"))
+        };
+        let order = [
+            pos("ghapi2db.go: Processing 1 repos - GHAPI Events part"),
+            pos("Error: GetRateLimit call failed 2 times while getting events, aborting"),
+            pos("ghapi2db.go: Processing 1 repos - GHAPI commits part"),
+            pos("ghapi2db comments restore: processing 1 repos"),
+            pos("ghapi2db reviews restore: processing 1 repos"),
+            pos("ghapi2db forks restore: processing 1 repos"),
+            pos("ghapi2db releases restore: processing 1 repos"),
+            pos("ghapi2db stars restore: processing 1 repos"),
+            pos("ghapi2db repo stats: processing 1 repos"),
+            pos("Time: "),
+            pos("ghapi2db: 1 GitHub API call(s) failed after all retries"),
+        ];
+        assert!(order.windows(2).all(|w| w[0] < w[1]), "{lines:#?}");
+        assert_eq!(
+            lines.last().map(String::as_str),
+            Some(lost_calls(1, "org/repo issue events").as_str())
+        );
+        assert_eq!(s.count("select count(*) from gha_comments"), 1);
+        assert_eq!(s.code(0), Some(3));
     });
 }

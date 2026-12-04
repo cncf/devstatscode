@@ -1,9 +1,17 @@
 package devstatscode
 
 import (
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
 	"testing"
+	"time"
 
 	lib "github.com/cncf/devstatscode"
+	"github.com/google/go-github/v38/github"
 	"github.com/lib/pq"
 )
 
@@ -81,6 +89,68 @@ func TestPqRetryable(t *testing.T) {
 		got := lib.PqRetryable(e)
 		if got != test.expected {
 			t.Errorf("code '%s' constraint '%s': expected retryable=%v, got %v", test.code, test.constraint, test.expected, got)
+		}
+	}
+}
+
+// A GitHub API error is put into a class and the process goes on (HandlePossibleError ends it with status 0 for
+// every error it has no rule for)
+func TestClassifyPossibleError(t *testing.T) {
+	lib.FatalOnError(os.Setenv("GHA2DB_SKIPLOG", "1"))
+	defer func() { _ = os.Unsetenv("GHA2DB_SKIPLOG") }()
+	apiURL, _ := url.Parse("https://api.github.com/repos/org/repo/pulls/195")
+	answer := func(status int, message string) error {
+		return &github.ErrorResponse{
+			Response: &http.Response{StatusCode: status, Request: &http.Request{Method: "GET", URL: apiURL}},
+			Message:  message,
+		}
+	}
+	// "301" in the URL of the call (a real case: pull request 30108): the rule for a moved repository looks for it
+	// in the whole error text
+	apiURL301, _ := url.Parse("https://api.github.com/repos/org/repo/pulls/30108")
+	answer301 := func(status int, message string) error {
+		return &github.ErrorResponse{
+			Response: &http.Response{StatusCode: status, Request: &http.Request{Method: "GET", URL: apiURL301}},
+			Message:  message,
+		}
+	}
+	var testCases = []struct {
+		name     string
+		err      error
+		expected string
+	}{
+		{"no error", nil, ""},
+		{"503", answer(503, "Service Unavailable"), lib.ServerError},
+		{"503 for a URL with 301 in it", answer301(503, ""), lib.ServerError},
+		{"401 for a URL with 301 in it", answer301(401, "Bad credentials"), lib.APIError},
+		{"422 for a URL with 301 in it", answer301(422, "Validation Failed"), lib.APIError},
+		{"404 for a URL with 301 in it", answer301(404, "Not Found"), lib.NotFound},
+		{"no answer for a URL with 301 in it", &url.Error{Op: "Get", URL: apiURL301.String(), Err: io.EOF}, lib.ServerError},
+		{"301", answer(301, "Moved Permanently"), lib.MovedPermanently},
+		{"301 for a URL with 301 in it", answer301(301, "Moved Permanently"), lib.MovedPermanently},
+		{"another error that names 301", errors.New("stopped after 10 redirects, the last one was 301"), lib.MovedPermanently},
+		{"504", answer(504, "We couldn't respond to your request in time"), lib.ServerError},
+		{"500", answer(500, "Internal Server Error"), lib.ServerError},
+		{"502 as before", answer(502, "Server Error"), lib.ServerError},
+		{"502 with another text", answer(502, "Bad Gateway"), lib.ServerError},
+		{"599", answer(599, "x"), lib.ServerError},
+		{"no answer: connection closed", &url.Error{Op: "Get", URL: apiURL.String(), Err: io.EOF}, lib.ServerError},
+		{"no answer: time limit", &url.Error{Op: "Get", URL: apiURL.String(), Err: errors.New("context deadline exceeded")}, lib.ServerError},
+		{"no answer, wrapped", fmt.Errorf("call: %w", &url.Error{Op: "Get", URL: apiURL.String(), Err: io.ErrUnexpectedEOF}), lib.ServerError},
+		{"404", answer(404, "Not Found"), lib.NotFound},
+		{"410", answer(410, "This issue was deleted"), lib.IssueIsDeleted},
+		{"409 empty repository", answer(409, "Git Repository is empty."), lib.NotFound},
+		{"rate limit", &github.RateLimitError{Rate: github.Rate{Reset: github.Timestamp{Time: time.Now().Add(time.Minute)}}, Response: &http.Response{StatusCode: 403, Request: &http.Request{Method: "GET", URL: apiURL}}, Message: "API rate limit exceeded"}, "rate"},
+		{"abuse", &github.AbuseRateLimitError{Response: &http.Response{StatusCode: 403, Request: &http.Request{Method: "GET", URL: apiURL}}, Message: "abuse"}, lib.Abuse},
+		{"202 accepted", &github.AcceptedError{}, lib.APIError},
+		{"422", answer(422, "Validation Failed"), lib.APIError},
+		{"451", answer(451, "Repository access blocked"), lib.APIError},
+		{"something else", errors.New("unexpected end of JSON input"), lib.APIError},
+	}
+	for index, test := range testCases {
+		got := lib.ClassifyPossibleError(test.err, "org/repo", "PullRequests.Get")
+		if got != test.expected {
+			t.Errorf("test number %d (%s): expected %q, got %q", index+1, test.name, test.expected, got)
 		}
 	}
 }

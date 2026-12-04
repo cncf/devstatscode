@@ -3,6 +3,7 @@ package devstatscode
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
@@ -416,6 +417,43 @@ func HandlePossibleError(err error, cfg, info string) string {
 		os.Exit(0)
 	}
 	return ""
+}
+
+// ClassifyPossibleError - like HandlePossibleError, but it never ends the process. An HTTP 5xx answer and an error
+// without any answer (the request could not be performed) return ServerError, the errors HandlePossibleError knows
+// (rate limit, abuse, deleted, not found, empty repository, moved) return what it returns, any other error returns
+// APIError. The caller tries again and, when that does not help, skips what it was getting and goes on.
+func ClassifyPossibleError(err error, cfg, info string) string {
+	if err == nil {
+		return ""
+	}
+	// the HTTP status of the answer, 0 when the error is not an answer of the GitHub API
+	status := 0
+	var errResp *github.ErrorResponse
+	if errors.As(err, &errResp) && errResp.Response != nil {
+		status = errResp.Response.StatusCode
+	}
+	if status >= 500 {
+		Printf("Server Error (%s) for %v: %v\n", info, cfg, err)
+		return ServerError
+	}
+	var urlErr *url.Error
+	if status == 0 && errors.As(err, &urlErr) {
+		Printf("Network error (%s) for %v: %v\n", info, cfg, err)
+		return ServerError
+	}
+	_, rate := err.(*github.RateLimitError)
+	_, abuse := err.(*github.AbuseRateLimitError)
+	errStr := err.Error()
+	// HandlePossibleError looks for "301" in the whole error text, which also names the URL: an answer with another
+	// status for a URL that has 301 in it (pull request 30108) does not say that the repository moved
+	moved := strings.Contains(errStr, "301") && (status == 0 || status == 301)
+	if rate || abuse || moved || strings.Contains(errStr, "410 This issue was deleted") || strings.Contains(errStr, "404 Not Found") ||
+		strings.Contains(errStr, "502 Server Error") || strings.Contains(errStr, "409 Git Repository is empty") {
+		return HandlePossibleError(err, cfg, info)
+	}
+	Printf("API error (%s) for %v: %T:%v\n", info, cfg, err, err)
+	return APIError
 }
 
 func ghActorIDOrNil(actPtr *github.User) interface{} {

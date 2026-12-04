@@ -410,9 +410,107 @@ fn time_until(t: DateTime<Utc>) -> GoDuration {
     GoDuration((t - Utc::now()).num_nanoseconds().unwrap_or(i64::MAX))
 }
 
+/// Go `apiFailuresExitCode`: the exit status of a run that finished all its passes but lost at
+/// least one GitHub API call after all retries (0: nothing was lost; 1 and 2: fatal errors).
+pub const API_FAILURES_EXIT_CODE: i32 = 3;
+
+/// Go `apiFailuresShown`: how many lost calls the final line names.
+const API_FAILURES_SHOWN: usize = 10;
+
+/// Go `apiFailuresPatience`: after this many calls were given up in one run GitHub is not
+/// answering (or the run is incomplete anyway): a failing call is not tried again from then on,
+/// so a run during a GitHub outage does not wait through all the pauses for every call it makes.
+const API_FAILURES_PATIENCE: usize = 10;
+
+/// The GitHub API calls that still failed after all retries: what they were getting is missing
+/// in this run.
+static API_FAILURES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Go `apiFailed`: remember a GitHub API call that was given up after all retries; the run goes
+/// on with everything else and ends with [`API_FAILURES_EXIT_CODE`].
+pub fn api_failed(info: &str) {
+    let failures = {
+        let mut failed = API_FAILURES.lock().unwrap_or_else(|p| p.into_inner());
+        failed.push(info.to_string());
+        failed.len()
+    };
+    if failures == API_FAILURES_PATIENCE {
+        printf!(
+            "ghapi2db: {} GitHub API calls failed after all retries, from now on a failing call is not tried again\n",
+            failures
+        );
+    }
+}
+
+/// Go `apiRetryAllowed`: false when so many calls were given up in this run
+/// ([`API_FAILURES_PATIENCE`]) that a failing call is not tried again.
+pub fn api_retry_allowed() -> bool {
+    API_FAILURES.lock().unwrap_or_else(|p| p.into_inner()).len() < API_FAILURES_PATIENCE
+}
+
+/// Go `apiFailuresLine`: the final line about the calls given up and their number (`None` when
+/// there were none); the calls are named in alphabetical order (the passes run in threads), the
+/// first [`API_FAILURES_SHOWN`] of them.
+pub fn api_failures_line() -> Option<(String, usize)> {
+    let mut shown = API_FAILURES
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone();
+    let failures = shown.len();
+    if failures == 0 {
+        return None;
+    }
+    shown.sort();
+    let more = if failures > API_FAILURES_SHOWN {
+        shown.truncate(API_FAILURES_SHOWN);
+        format!(" and {} more", failures - API_FAILURES_SHOWN)
+    } else {
+        String::new()
+    };
+    Some((
+        format!(
+            "ghapi2db: {} GitHub API call(s) failed after all retries, the data may be incomplete: {}{}",
+            failures,
+            shown.join("; "),
+            more
+        ),
+        failures,
+    ))
+}
+
+/// Go `apiRetryPause`: the pause before the next try of a GitHub API call that failed with a
+/// server or transport error — 2, 4, 8, … seconds, never more than `GHA2DB_MAX_GHAPI_WAIT`
+/// (`ctx.max_ghapi_wait_seconds`); no pause after the last try (`try_` counts from 1).
+pub fn api_retry_pause(ctx: &Ctx, try_: i64) -> Duration {
+    if try_ >= ctx.max_ghapi_retry || try_ < 1 {
+        return Duration::ZERO;
+    }
+    let mut secs = ctx.max_ghapi_wait_seconds;
+    if try_ < 30 && (1i64 << try_) < secs {
+        secs = 1i64 << try_;
+    }
+    if secs < 0 {
+        secs = 0;
+    }
+    Duration::from_secs(secs as u64)
+}
+
+/// Go `apiRetryWait`: sleep [`api_retry_pause`].
+pub fn api_retry_wait(ctx: &Ctx, try_: i64) {
+    let wait = api_retry_pause(ctx, try_);
+    if !wait.is_zero() {
+        std::thread::sleep(wait);
+    }
+}
+
 /// Go `apiPage` - true: process next page, false: skip repo; retries 403
-/// abuse with backoff.
+/// abuse with backoff; an HTTP 5xx answer, a 401 (GitHub answers "Bad
+/// credentials" for a good token now and then; another token is used on the
+/// next try) and a call without any answer are tried again too
+/// ([`api_retry_wait`], [`api_retry_allowed`]), and what such errors make it
+/// give up is remembered ([`api_failed`]).
 pub fn api_page(ctx: &Ctx, info: &str, call: &mut dyn FnMut() -> PageResult) -> bool {
+    let mut failed = 0;
     for try_ in 1..=ctx.max_ghapi_retry {
         let (resp, more, err) = call();
         let status = resp.as_ref().map(|r| r.status).unwrap_or(0);
@@ -474,6 +572,23 @@ pub fn api_page(ctx: &Ctx, info: &str, call: &mut dyn FnMut() -> PageResult) -> 
             std::thread::sleep(Duration::from_secs(10 * try_ as u64));
             continue;
         }
+        if resp.is_some() && (status >= 500 || status == 401) {
+            failed += 1;
+            if !api_retry_allowed() {
+                printf!("{}: status {}, not tried again\n", info, status);
+                api_failed(info);
+                return false;
+            }
+            printf!(
+                "{}: status {}, retry {}/{}\n",
+                info,
+                status,
+                try_,
+                ctx.max_ghapi_retry
+            );
+            api_retry_wait(ctx, try_);
+            continue;
+        }
         if resp.is_some() && status >= 400 {
             printf!("{}: status {}, skipping\n", info, status);
             return false;
@@ -482,8 +597,28 @@ pub fn api_page(ctx: &Ctx, info: &str, call: &mut dyn FnMut() -> PageResult) -> 
             if ctx.ghapi_error_is_fatal {
                 fatal_on_err::<(), _>(Err(&e));
             }
+            if resp.is_none() {
+                failed += 1;
+                if !api_retry_allowed() {
+                    printf!("{}: error: {}, not tried again\n", info, e);
+                    api_failed(info);
+                    return false;
+                }
+                printf!(
+                    "{}: error: {}, retry {}/{}\n",
+                    info,
+                    e,
+                    try_,
+                    ctx.max_ghapi_retry
+                );
+                api_retry_wait(ctx, try_);
+                continue;
+            }
             printf!("{}: error: {}, skipping\n", info, e);
             return false;
+        }
+        if failed > 0 {
+            printf!("{}: recovered after {} retries\n", info, failed);
         }
         return more;
     }
@@ -492,6 +627,11 @@ pub fn api_page(ctx: &Ctx, info: &str, call: &mut dyn FnMut() -> PageResult) -> 
         info,
         ctx.max_ghapi_retry
     );
+    // only what server, credentials or transport errors made us give up counts as lost (a plain
+    // 403 on every try is how GitHub answers for a repository it does not serve)
+    if failed > 0 {
+        api_failed(info);
+    }
     false
 }
 
@@ -1481,4 +1621,401 @@ pub fn sync_stars(ctx: &mut Ctx) -> RestoreStats {
 
 pub fn sync_releases(ctx: &mut Ctx) -> RestoreStats {
     restore_pass(ctx, ApiPass::Releases, &restore_releases_repo)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The tests of the calls given up share the process-wide list.
+    static FAILURES_LOCK: Mutex<()> = Mutex::new(());
+
+    fn reset_api_failures() {
+        API_FAILURES
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
+    }
+
+    fn retry_ctx(retries: i64, max_wait: i64) -> Ctx {
+        Ctx {
+            max_ghapi_retry: retries,
+            max_ghapi_wait_seconds: max_wait,
+            ..Ctx::default()
+        }
+    }
+
+    /// The pause before the next try: 2, 4, 8, … seconds, never more than
+    /// `GHA2DB_MAX_GHAPI_WAIT`, none after the last try (the cases of Go `TestAPIRetryPause`).
+    #[test]
+    fn api_retry_pause_grows_up_to_the_limit() {
+        let cases: Vec<(i64, i64, Vec<u64>)> = vec![
+            // the defaults: 34 seconds in total
+            (6, 10, vec![2, 4, 8, 10, 10, 0]),
+            (6, 0, vec![0, 0, 0, 0, 0, 0]),
+            (6, 3, vec![2, 3, 3, 3, 3, 0]),
+            (3, 3600, vec![2, 4, 0]),
+            (1, 10, vec![0]),
+            (8, 100, vec![2, 4, 8, 16, 32, 64, 100, 0]),
+            (2, -5, vec![0, 0]),
+        ];
+        for (index, (retries, max_wait, expected)) in cases.iter().enumerate() {
+            let ctx = retry_ctx(*retries, *max_wait);
+            let got: Vec<u64> = (1..=*retries)
+                .map(|try_| api_retry_pause(&ctx, try_).as_secs())
+                .collect();
+            assert_eq!(&got, expected, "test number {}", index + 1);
+        }
+        let ctx = retry_ctx(100, 7);
+        for try_ in [0, -1, 40, 64, 99] {
+            let expected = if try_ < 1 { 0 } else { 7 };
+            assert_eq!(
+                api_retry_pause(&ctx, try_).as_secs(),
+                expected,
+                "try {try_}"
+            );
+        }
+    }
+
+    /// The calls given up are counted, the first ten are named (Go `TestAPIFailuresLine`).
+    #[test]
+    fn api_failures_line_names_the_first_ten() {
+        std::env::set_var("GHA2DB_SKIPLOG", "1");
+        let _lock = FAILURES_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        reset_api_failures();
+        assert_eq!(api_failures_line(), None);
+        // named in alphabetical order whatever thread reported first
+        api_failed("org/repo pull request 195");
+        api_failed("org/repo issue events");
+        assert_eq!(
+            api_failures_line(),
+            Some((
+                "ghapi2db: 2 GitHub API call(s) failed after all retries, the data may be incomplete: org/repo issue events; org/repo pull request 195".to_string(),
+                2
+            ))
+        );
+        for _ in 0..11 {
+            api_failed("a");
+        }
+        let (line, n) = api_failures_line().unwrap();
+        assert_eq!(n, 13);
+        assert!(
+            line.ends_with(": a; a; a; a; a; a; a; a; a; a and 3 more"),
+            "{line}"
+        );
+        assert_eq!(line.matches(';').count(), API_FAILURES_SHOWN - 1, "{line}");
+        reset_api_failures();
+    }
+
+    /// After `API_FAILURES_PATIENCE` calls were given up in a run a failing call is not tried
+    /// again (Go `TestAPIRetryAllowed`).
+    #[test]
+    fn api_retry_allowed_until_the_limit() {
+        std::env::set_var("GHA2DB_SKIPLOG", "1");
+        let _lock = FAILURES_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        reset_api_failures();
+        for i in 0..API_FAILURES_PATIENCE {
+            assert!(
+                api_retry_allowed(),
+                "{i} call(s) given up: a failing call must still be tried again"
+            );
+            api_failed("org/repo PRs");
+        }
+        for i in 0..3 {
+            assert!(
+                !api_retry_allowed(),
+                "{} calls given up: a failing call must not be tried again",
+                API_FAILURES_PATIENCE + i
+            );
+            api_failed("org/repo PRs");
+        }
+        assert_eq!(
+            api_failures_line().map(|(_, n)| n),
+            Some(API_FAILURES_PATIENCE + 3)
+        );
+        reset_api_failures();
+    }
+
+    /// `api_page` tries an HTTP 5xx answer, a 401 and a call without any answer again; what it
+    /// gives up is remembered (the cases of Go `TestAPIPageRetries`).
+    #[test]
+    fn api_page_retries_server_errors() {
+        std::env::set_var("GHA2DB_SKIPLOG", "1");
+        let _lock = FAILURES_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let answer = |status: u16| {
+            Some(Response {
+                status,
+                ..Response::default()
+            })
+        };
+        let api_err = |status: u16| {
+            Some(Error::Api {
+                method: "GET".to_string(),
+                url: "/x".to_string(),
+                status,
+                message: String::new(),
+                errors: Vec::new(),
+                documentation_url: String::new(),
+            })
+        };
+        let no_answer = || {
+            Some(Error::Url {
+                op: "Get".to_string(),
+                url: "https://api.github.com/x".to_string(),
+                cause: "EOF".to_string(),
+            })
+        };
+        type Steps = Vec<PageResult>;
+        // name, tries, the answers, expected result, expected calls, expected failures
+        type Case = (&'static str, i64, Steps, bool, usize, Vec<&'static str>);
+        let cases: Vec<Case> = vec![
+            (
+                "works at once",
+                3,
+                vec![(answer(200), true, None)],
+                true,
+                1,
+                vec![],
+            ),
+            (
+                "503 twice, then the page",
+                3,
+                vec![
+                    (answer(503), false, api_err(503)),
+                    (answer(503), false, api_err(503)),
+                    (answer(200), true, None),
+                ],
+                true,
+                3,
+                vec![],
+            ),
+            (
+                "504, then the last page",
+                6,
+                vec![
+                    (answer(504), false, api_err(504)),
+                    (answer(200), false, None),
+                ],
+                false,
+                2,
+                vec![],
+            ),
+            (
+                "no answer, then the page",
+                3,
+                vec![(None, false, no_answer()), (answer(200), true, None)],
+                true,
+                2,
+                vec![],
+            ),
+            (
+                "503 on every try",
+                3,
+                vec![
+                    (answer(503), false, api_err(503)),
+                    (answer(503), false, api_err(503)),
+                    (answer(503), false, api_err(503)),
+                ],
+                false,
+                3,
+                vec!["org/repo PRs"],
+            ),
+            (
+                "no answer on every try",
+                2,
+                vec![(None, false, no_answer()), (None, false, no_answer())],
+                false,
+                2,
+                vec!["org/repo PRs"],
+            ),
+            (
+                "500, no answer, 502: given up",
+                3,
+                vec![
+                    (answer(500), false, api_err(500)),
+                    (None, false, no_answer()),
+                    (answer(502), false, api_err(502)),
+                ],
+                false,
+                3,
+                vec!["org/repo PRs"],
+            ),
+            (
+                "one try only",
+                1,
+                vec![(answer(503), false, api_err(503))],
+                false,
+                1,
+                vec!["org/repo PRs"],
+            ),
+            (
+                "404 is no failure",
+                3,
+                vec![(answer(404), false, api_err(404))],
+                false,
+                1,
+                vec![],
+            ),
+            (
+                "410 is no failure",
+                3,
+                vec![(answer(410), false, api_err(410))],
+                false,
+                1,
+                vec![],
+            ),
+            (
+                "422 is skipped at once",
+                3,
+                vec![(answer(422), false, api_err(422))],
+                false,
+                1,
+                vec![],
+            ),
+            (
+                "an error with an answer is skipped at once",
+                3,
+                vec![(
+                    answer(200),
+                    false,
+                    Some(Error::Json {
+                        go_type: "*json.SyntaxError",
+                        message: "invalid character".to_string(),
+                    }),
+                )],
+                false,
+                1,
+                vec![],
+            ),
+        ];
+        // name, the calls given up earlier in the run, then as above
+        type LimitCase = (
+            &'static str,
+            usize,
+            i64,
+            Steps,
+            bool,
+            usize,
+            Vec<&'static str>,
+        );
+        let limit_cases: Vec<LimitCase> = vec![
+            // "Bad credentials" for a good token: the next try uses another token
+            (
+                "401, then the page",
+                0,
+                3,
+                vec![
+                    (answer(401), false, api_err(401)),
+                    (answer(200), true, None),
+                ],
+                true,
+                2,
+                vec![],
+            ),
+            (
+                "401 on every try",
+                0,
+                2,
+                vec![
+                    (answer(401), false, api_err(401)),
+                    (answer(401), false, api_err(401)),
+                ],
+                false,
+                2,
+                vec!["org/repo PRs"],
+            ),
+            // GitHub is not answering: after API_FAILURES_PATIENCE calls given up a failing call
+            // is not tried again
+            (
+                "one call left before the limit: all tries",
+                API_FAILURES_PATIENCE - 1,
+                2,
+                vec![
+                    (answer(503), false, api_err(503)),
+                    (answer(503), false, api_err(503)),
+                ],
+                false,
+                2,
+                vec!["org/repo PRs"],
+            ),
+            (
+                "503 at the limit: one try",
+                API_FAILURES_PATIENCE,
+                3,
+                vec![(answer(503), false, api_err(503))],
+                false,
+                1,
+                vec!["org/repo PRs"],
+            ),
+            (
+                "401 at the limit: one try",
+                API_FAILURES_PATIENCE,
+                3,
+                vec![(answer(401), false, api_err(401))],
+                false,
+                1,
+                vec!["org/repo PRs"],
+            ),
+            (
+                "no answer at the limit: one try",
+                API_FAILURES_PATIENCE + 5,
+                3,
+                vec![(None, false, no_answer())],
+                false,
+                1,
+                vec!["org/repo PRs"],
+            ),
+            (
+                "a call that works at the limit",
+                API_FAILURES_PATIENCE,
+                3,
+                vec![(answer(200), true, None)],
+                true,
+                1,
+                vec![],
+            ),
+            (
+                "404 at the limit is no failure",
+                API_FAILURES_PATIENCE,
+                3,
+                vec![(answer(404), false, api_err(404))],
+                false,
+                1,
+                vec![],
+            ),
+        ];
+        let all_cases = cases
+            .into_iter()
+            .map(|(name, retries, steps, expected, calls, failures)| {
+                (name, 0usize, retries, steps, expected, calls, failures)
+            })
+            .chain(limit_cases);
+        for (index, (name, lost, retries, steps, expected, expected_calls, failures)) in
+            all_cases.enumerate()
+        {
+            reset_api_failures();
+            for _ in 0..lost {
+                api_failed("earlier");
+            }
+            let ctx = retry_ctx(retries, 0);
+            let mut steps = steps.into_iter();
+            let mut calls = 0;
+            let got = api_page(&ctx, "org/repo PRs", &mut || {
+                calls += 1;
+                steps.next().expect("more calls than answers")
+            });
+            let recorded = API_FAILURES.lock().unwrap_or_else(|p| p.into_inner())[lost..].to_vec();
+            assert_eq!(
+                (got, calls, recorded),
+                (
+                    expected,
+                    expected_calls,
+                    failures.iter().map(|f| f.to_string()).collect::<Vec<_>>()
+                ),
+                "test number {} ({name})",
+                index + 1
+            );
+        }
+        reset_api_failures();
+    }
 }

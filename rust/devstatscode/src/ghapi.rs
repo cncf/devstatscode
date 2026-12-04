@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, FixedOffset, Utc};
 
 use crate::consts::{
-    ABUSE, GHOST_ACTOR_ID, GHOST_ACTOR_LOGIN, HIDE_CFG_FILE, ISSUE_IS_DELETED, MOVED_PERMANENTLY,
-    NOT_FOUND, NULL,
+    ABUSE, API_ERROR, GHOST_ACTOR_ID, GHOST_ACTOR_LOGIN, HIDE_CFG_FILE, ISSUE_IS_DELETED,
+    MOVED_PERMANENTLY, NOT_FOUND, NULL, SERVER_ERROR,
 };
 use crate::context::Ctx;
 use crate::error::fatal_on_err;
@@ -572,6 +572,53 @@ pub fn handle_possible_error(err: Option<&github::Error>, cfg: &str, info: &str)
         err
     ));
     std::process::exit(0);
+}
+
+/// Go `ClassifyPossibleError`: like [`handle_possible_error`], but it never ends the process.
+/// An HTTP 5xx answer and an error without any answer (the request could not be performed)
+/// return [`SERVER_ERROR`], the errors `handle_possible_error` knows (rate limit, abuse, deleted,
+/// not found, empty repository, moved) return what it returns, any other error returns
+/// [`API_ERROR`]. The caller tries again and, when that does not help, skips what it was getting
+/// and goes on.
+pub fn classify_possible_error(err: Option<&github::Error>, cfg: &str, info: &str) -> String {
+    let err = match err {
+        None => return String::new(),
+        Some(e) => e,
+    };
+    // the HTTP status of the answer, 0 when the error is not an answer of the GitHub API
+    let status = match err {
+        github::Error::Api { status, .. } => *status,
+        _ => 0,
+    };
+    if status >= 500 {
+        printf(&format!("Server Error ({info}) for {cfg}: {err}\n"));
+        return SERVER_ERROR.to_string();
+    }
+    if matches!(err, github::Error::Url { .. }) {
+        printf(&format!("Network error ({info}) for {cfg}: {err}\n"));
+        return SERVER_ERROR.to_string();
+    }
+    let err_str = err.to_string();
+    // handle_possible_error looks for "301" in the whole error text, which also names the URL:
+    // an answer with another status for a URL that has 301 in it (pull request 30108) does not
+    // say that the repository moved
+    let moved = err_str.contains("301") && (status == 0 || status == 301);
+    if err.is_rate_limit()
+        || err.is_abuse()
+        || moved
+        || err_str.contains("410 This issue was deleted")
+        || err_str.contains("404 Not Found")
+        || err_str.contains("502 Server Error")
+        || err_str.contains("409 Git Repository is empty")
+    {
+        return handle_possible_error(Some(err), cfg, info);
+    }
+    printf(&format!(
+        "API error ({info}) for {cfg}: {}:{}\n",
+        err.go_type(),
+        err
+    ));
+    API_ERROR.to_string()
 }
 
 // ---------------------------------------------------------------------------
@@ -2488,6 +2535,185 @@ mod tests {
                 .unwrap()
                 .fixed_offset(),
             ..Default::default()
+        }
+    }
+
+    /// A GitHub API error is put into a class and the process goes on (the cases of Go
+    /// `TestClassifyPossibleError`).
+    #[test]
+    fn classify_possible_error_classes() {
+        std::env::set_var("GHA2DB_SKIPLOG", "1");
+        let url = "https://api.github.com/repos/org/repo/pulls/195";
+        let answer = |status: u16, message: &str| github::Error::Api {
+            method: "GET".to_string(),
+            url: url.to_string(),
+            status,
+            message: message.to_string(),
+            errors: Vec::new(),
+            documentation_url: String::new(),
+        };
+        let no_answer = |cause: &str| github::Error::Url {
+            op: "Get".to_string(),
+            url: url.to_string(),
+            cause: cause.to_string(),
+        };
+        // "301" in the URL of the call (a real case: pull request 30108): the rule for a moved
+        // repository looks for it in the whole error text
+        let url301 = "https://api.github.com/repos/org/repo/pulls/30108";
+        let answer301 = |status: u16, message: &str| github::Error::Api {
+            method: "GET".to_string(),
+            url: url301.to_string(),
+            status,
+            message: message.to_string(),
+            errors: Vec::new(),
+            documentation_url: String::new(),
+        };
+        let cases: Vec<(&str, Option<github::Error>, &str)> = vec![
+            ("no error", None, ""),
+            (
+                "503",
+                Some(answer(503, "Service Unavailable")),
+                SERVER_ERROR,
+            ),
+            (
+                "503 for a URL with 301 in it",
+                Some(answer301(503, "")),
+                SERVER_ERROR,
+            ),
+            (
+                "401 for a URL with 301 in it",
+                Some(answer301(401, "Bad credentials")),
+                API_ERROR,
+            ),
+            (
+                "422 for a URL with 301 in it",
+                Some(answer301(422, "Validation Failed")),
+                API_ERROR,
+            ),
+            (
+                "404 for a URL with 301 in it",
+                Some(answer301(404, "Not Found")),
+                NOT_FOUND,
+            ),
+            (
+                "no answer for a URL with 301 in it",
+                Some(github::Error::Url {
+                    op: "Get".to_string(),
+                    url: url301.to_string(),
+                    cause: "EOF".to_string(),
+                }),
+                SERVER_ERROR,
+            ),
+            (
+                "301",
+                Some(answer(301, "Moved Permanently")),
+                MOVED_PERMANENTLY,
+            ),
+            (
+                "301 for a URL with 301 in it",
+                Some(answer301(301, "Moved Permanently")),
+                MOVED_PERMANENTLY,
+            ),
+            (
+                "another error that names 301",
+                Some(github::Error::Json {
+                    go_type: "*errors.errorString",
+                    message: "stopped after 10 redirects, the last one was 301".to_string(),
+                }),
+                MOVED_PERMANENTLY,
+            ),
+            (
+                "504",
+                Some(answer(504, "We couldn't respond to your request in time")),
+                SERVER_ERROR,
+            ),
+            (
+                "500",
+                Some(answer(500, "Internal Server Error")),
+                SERVER_ERROR,
+            ),
+            (
+                "502 as before",
+                Some(answer(502, "Server Error")),
+                SERVER_ERROR,
+            ),
+            (
+                "502 with another text",
+                Some(answer(502, "Bad Gateway")),
+                SERVER_ERROR,
+            ),
+            ("599", Some(answer(599, "x")), SERVER_ERROR),
+            (
+                "no answer: connection closed",
+                Some(no_answer("EOF")),
+                SERVER_ERROR,
+            ),
+            (
+                "no answer: time limit",
+                Some(no_answer("context deadline exceeded")),
+                SERVER_ERROR,
+            ),
+            (
+                "no answer: cut",
+                Some(no_answer("unexpected EOF")),
+                SERVER_ERROR,
+            ),
+            ("404", Some(answer(404, "Not Found")), NOT_FOUND),
+            (
+                "410",
+                Some(answer(410, "This issue was deleted")),
+                ISSUE_IS_DELETED,
+            ),
+            (
+                "409 empty repository",
+                Some(answer(409, "Git Repository is empty.")),
+                NOT_FOUND,
+            ),
+            (
+                "rate limit",
+                Some(github::Error::RateLimit {
+                    method: "GET".to_string(),
+                    url: url.to_string(),
+                    status: 403,
+                    message: "API rate limit exceeded".to_string(),
+                    rate: github::Rate::default(),
+                }),
+                "rate",
+            ),
+            (
+                "abuse",
+                Some(github::Error::Abuse {
+                    method: "GET".to_string(),
+                    url: url.to_string(),
+                    status: 403,
+                    message: "abuse".to_string(),
+                    retry_after: None,
+                }),
+                ABUSE,
+            ),
+            ("202 accepted", Some(github::Error::Accepted), API_ERROR),
+            ("422", Some(answer(422, "Validation Failed")), API_ERROR),
+            (
+                "451",
+                Some(answer(451, "Repository access blocked")),
+                API_ERROR,
+            ),
+            (
+                "something else",
+                Some(github::Error::Json {
+                    go_type: "*json.SyntaxError",
+                    message: "unexpected end of JSON input".to_string(),
+                }),
+                API_ERROR,
+            ),
+        ];
+        for (index, (name, err, expected)) in cases.iter().enumerate() {
+            assert_eq!(
+                classify_possible_error(err.as_ref(), "org/repo", "PullRequests.Get"),
+                *expected,
+                "test number {} ({name})",
+                index + 1
+            );
         }
     }
 

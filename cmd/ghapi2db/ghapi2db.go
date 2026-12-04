@@ -641,6 +641,8 @@ func syncCommits(ctx *lib.Ctx) {
 			// start infinite for (paging)
 			for {
 				got := false
+				// tries that ended with a server, transport or unknown error
+				failed := 0
 				/// start trials
 				for tr := 0; tr < ctx.MaxGHAPIRetry; tr++ {
 					hint, _, rem, waitPeriod := lib.GetRateLimits(gctx, ctx, gc, true)
@@ -678,7 +680,7 @@ func syncCommits(ctx *lib.Ctx) {
 						commits, resp, e = cl.Repositories.ListCommits(gctx, org, repo, copt)
 						return
 					})
-					res := lib.HandlePossibleError(err, orgRepo, "Repositories.ListCommits")
+					res := lib.ClassifyPossibleError(err, orgRepo, "Repositories.ListCommits")
 					if res != "" {
 						if res == lib.Abuse {
 							wait := time.Duration(int(math.Pow(2.0, float64(tr+3)))) * time.Second
@@ -700,6 +702,13 @@ func syncCommits(ctx *lib.Ctx) {
 							ch <- false
 							return
 						}
+						if res == lib.ServerError || res == lib.APIError {
+							failed++
+							if !apiRetryAllowed() {
+								break
+							}
+							apiRetryWait(ctx, tr+1)
+						}
 						continue
 					} else {
 						thrMutex.Lock()
@@ -711,6 +720,9 @@ func syncCommits(ctx *lib.Ctx) {
 						}
 						thrMutex.Unlock()
 					}
+					if failed > 0 {
+						lib.Printf("Recovered (Repositories.ListCommits) for %v after %d retries\n", orgRepo, failed)
+					}
 					got = true
 					break
 				}
@@ -721,6 +733,9 @@ func syncCommits(ctx *lib.Ctx) {
 						os.Exit(2)
 					} else {
 						lib.Printf("Error: GetRateLimit call failed %d times while getting events, aborting\n", ctx.MaxGHAPIRetry)
+						if failed > 0 {
+							apiFailed(orgRepo + " commits")
+						}
 						ch <- false
 						return
 					}
@@ -977,6 +992,8 @@ func syncEvents(ctx *lib.Ctx) {
 			nPages := 0
 			for {
 				got := false
+				// tries that ended with a server, transport or unknown error
+				failed := 0
 				for tr := 0; tr < ctx.MaxGHAPIRetry; tr++ {
 					hint, _, rem, waitPeriod := lib.GetRateLimits(gctx, ctx, gc, true)
 					if ctx.GitHubDebug > 0 {
@@ -1015,7 +1032,7 @@ func syncEvents(ctx *lib.Ctx) {
 						events, resp, e = cl.Issues.ListRepositoryEvents(gctx, org, repo, opt)
 						return
 					})
-					res := lib.HandlePossibleError(err, gcfg.String(), "Issues.ListRepositoryEvents")
+					res := lib.ClassifyPossibleError(err, gcfg.String(), "Issues.ListRepositoryEvents")
 					if res != "" {
 						if res == lib.Abuse {
 							wait := time.Duration(int(math.Pow(2.0, float64(tr+3)))) * time.Second
@@ -1037,6 +1054,13 @@ func syncEvents(ctx *lib.Ctx) {
 							ch <- false
 							return
 						}
+						if res == lib.ServerError || res == lib.APIError {
+							failed++
+							if !apiRetryAllowed() {
+								break
+							}
+							apiRetryWait(ctx, tr+1)
+						}
 						continue
 					} else {
 						thrMutex.Lock()
@@ -1048,6 +1072,9 @@ func syncEvents(ctx *lib.Ctx) {
 						}
 						thrMutex.Unlock()
 					}
+					if failed > 0 {
+						lib.Printf("Recovered (Issues.ListRepositoryEvents) for %v after %d retries\n", gcfg.String(), failed)
+					}
 					got = true
 					break
 				}
@@ -1057,6 +1084,9 @@ func syncEvents(ctx *lib.Ctx) {
 						os.Exit(2)
 					} else {
 						lib.Printf("Error: GetRateLimit call failed %d times while getting events, aborting\n", ctx.MaxGHAPIRetry)
+						if failed > 0 {
+							apiFailed(orgRepo + " issue events")
+						}
 						ch <- false
 						return
 					}
@@ -1209,6 +1239,8 @@ func syncEvents(ctx *lib.Ctx) {
 						if !foundPR {
 							prNum := *issue.Number
 							got = false
+							// tries that ended with a server, transport or unknown error
+							failedPR := 0
 							for tr := 0; tr < ctx.MaxGHAPIRetry; tr++ {
 								hint, _, rem, waitPeriod := lib.GetRateLimits(gctx, ctx, gc, true)
 								if ctx.GitHubDebug > 0 {
@@ -1244,7 +1276,7 @@ func syncEvents(ctx *lib.Ctx) {
 									return
 								})
 								// bug 69: the message names the PR (number, issue id, event) instead of the bare repository config
-								res := lib.HandlePossibleError(err, cfg.String(), "PullRequests.Get")
+								res := lib.ClassifyPossibleError(err, cfg.String(), "PullRequests.Get")
 								if res != "" {
 									if res == lib.NotFound || res == lib.IssueIsDeleted {
 										// bug 69: a deleted PR (404/410) is not a transient error: it was retried MaxGHAPIRetry times
@@ -1269,6 +1301,13 @@ func syncEvents(ctx *lib.Ctx) {
 										thrMutex.Unlock()
 										time.Sleep(wait)
 									}
+									if res == lib.ServerError || res == lib.APIError {
+										failedPR++
+										if !apiRetryAllowed() {
+											break
+										}
+										apiRetryWait(ctx, tr+1)
+									}
 									continue
 								} else {
 									thrMutex.Lock()
@@ -1280,6 +1319,9 @@ func syncEvents(ctx *lib.Ctx) {
 									}
 									thrMutex.Unlock()
 								}
+								if failedPR > 0 {
+									lib.Printf("Recovered (PullRequests.Get) for %v after %d retries\n", cfg.String(), failedPR)
+								}
 								got = true
 								break
 							}
@@ -1288,9 +1330,13 @@ func syncEvents(ctx *lib.Ctx) {
 									lib.Fatalf("GetRateLimit call failed %d times while getting PR, aborting", ctx.MaxGHAPIRetry)
 									os.Exit(2)
 								} else {
-									lib.Printf("Error: GetRateLimit call failed %d times while getting PR, aborting\n", ctx.MaxGHAPIRetry)
-									ch <- false
-									return
+									// The pull request is not synced in this run, its issue events (and everything else
+									// of the repository) still are: giving the repository up here lost all its older events
+									lib.Printf("Error: getting the PR failed %d times, its events are kept: %v\n", ctx.MaxGHAPIRetry, cfg.String())
+									if failedPR > 0 {
+										apiFailed(fmt.Sprintf("%s pull request %d", orgRepo, prNum))
+									}
+									pr = nil
 								}
 							}
 							if pr != nil {
@@ -1823,4 +1869,10 @@ func main() {
 	}
 	dtEnd := time.Now()
 	lib.Printf("Time: %v\n", dtEnd.Sub(dtStart))
+	// Every pass ran, but what the GitHub API calls given up after all retries were getting is missing: say so and
+	// do not end with status 0
+	if line, failures := apiFailuresLine(); failures > 0 {
+		lib.Printf("%s\n", line)
+		os.Exit(apiFailuresExitCode)
+	}
 }

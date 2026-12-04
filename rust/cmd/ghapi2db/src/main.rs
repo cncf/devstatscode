@@ -17,11 +17,12 @@ use std::sync::{mpsc, Mutex};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, FixedOffset, Local, Utc};
-use devstatscode::consts::{ABUSE, HIDE_CFG_FILE, ISSUE_IS_DELETED, NOT_FOUND, REPO_NAMES_QUERY};
+use devstatscode::consts::{
+    ABUSE, API_ERROR, HIDE_CFG_FILE, ISSUE_IS_DELETED, NOT_FOUND, REPO_NAMES_QUERY, SERVER_ERROR,
+};
 use devstatscode::ghapi::{
-    current_repo_id, fmt_slice, get_rate_limits, get_recent_repos, gh_client,
-    handle_possible_error, repo_name_at, sync_issues_state, GoDuration, IssueConfig, IssuesMap,
-    PrsMap,
+    classify_possible_error, current_repo_id, fmt_slice, get_rate_limits, get_recent_repos,
+    gh_client, repo_name_at, sync_issues_state, GoDuration, IssueConfig, IssuesMap, PrsMap,
 };
 use devstatscode::github::{
     ApiResult, Client, CommitsListOptions, License, ListOptions, PullRequest, RepositoryCommit,
@@ -936,6 +937,8 @@ fn fetch_commits(
         let mut got = false;
         let mut commits: Vec<RepositoryCommit> = Vec::new();
         let mut next_page = 0i64;
+        // tries that ended with a server, transport or unknown error
+        let mut failed = 0;
         // start trials
         for tr in 0..ctx.max_ghapi_retry {
             let (hint, rem) = match rate_gate(sh, tr, "Repo commits", "commits", "commits") {
@@ -958,7 +961,8 @@ fn fetch_commits(
             let r = sh
                 .gc
                 .call(|cl| cl.repositories_list_commits(org, repo, &copt));
-            let res = handle_possible_error(r.error.as_ref(), org_repo, "Repositories.ListCommits");
+            let res =
+                classify_possible_error(r.error.as_ref(), org_repo, "Repositories.ListCommits");
             if !res.is_empty() {
                 if res == ABUSE {
                     abuse_backoff(sh, tr, "issues events");
@@ -967,9 +971,23 @@ fn fetch_commits(
                     printf!("Warning: not found: {}/{}\n", org, repo);
                     return false;
                 }
+                if res == SERVER_ERROR || res == API_ERROR {
+                    failed += 1;
+                    if !restore::api_retry_allowed() {
+                        break;
+                    }
+                    restore::api_retry_wait(ctx, tr + 1);
+                }
                 continue;
             }
             success_raise(sh, "issues events");
+            if failed > 0 {
+                printf!(
+                    "Recovered (Repositories.ListCommits) for {} after {} retries\n",
+                    org_repo,
+                    failed
+                );
+            }
             commits = r.value.unwrap_or_default();
             next_page = r.response.map(|resp| resp.next_page).unwrap_or(0);
             got = true;
@@ -977,7 +995,11 @@ fn fetch_commits(
         }
         // end trials
         if !got {
-            return retries_exhausted(ctx, "events");
+            let res = retries_exhausted(ctx, "events");
+            if failed > 0 {
+                restore::api_failed(&format!("{org_repo} commits"));
+            }
+            return res;
         }
         // Process commits
         if ctx.debug > 0 {
@@ -1310,6 +1332,8 @@ fn fetch_events(sh: &Shared<'_>, es: &EventsShared, filter: &EventsFilter, org_r
         let mut got = false;
         let mut events = Vec::new();
         let mut next_page = 0i64;
+        // tries that ended with a server, transport or unknown error
+        let mut failed = 0;
         for tr in 0..ctx.max_ghapi_retry {
             let (hint, rem) =
                 match rate_gate(sh, tr, "Issues Repo Events", "events", "issues events") {
@@ -1334,7 +1358,8 @@ fn fetch_events(sh: &Shared<'_>, es: &EventsShared, filter: &EventsFilter, org_r
                 .gc
                 .call(|cl| ApiResult::from(cl.issues_list_repository_events(org, repo, opt)));
             let (value, response, err) = (r.value, r.response, r.error);
-            let res = handle_possible_error(err.as_ref(), &gcfg_str, "Issues.ListRepositoryEvents");
+            let res =
+                classify_possible_error(err.as_ref(), &gcfg_str, "Issues.ListRepositoryEvents");
             if !res.is_empty() {
                 if res == ABUSE {
                     abuse_backoff(sh, tr, "issues events");
@@ -1343,16 +1368,34 @@ fn fetch_events(sh: &Shared<'_>, es: &EventsShared, filter: &EventsFilter, org_r
                     printf!("Warning: not found: {}/{}\n", org, repo);
                     return false;
                 }
+                if res == SERVER_ERROR || res == API_ERROR {
+                    failed += 1;
+                    if !restore::api_retry_allowed() {
+                        break;
+                    }
+                    restore::api_retry_wait(ctx, tr + 1);
+                }
                 continue;
             }
             success_raise(sh, "issues events");
+            if failed > 0 {
+                printf!(
+                    "Recovered (Issues.ListRepositoryEvents) for {} after {} retries\n",
+                    gcfg_str,
+                    failed
+                );
+            }
             events = value.unwrap_or_default();
             next_page = response.map(|resp| resp.next_page).unwrap_or(0);
             got = true;
             break;
         }
         if !got {
-            return retries_exhausted(ctx, "events");
+            let res = retries_exhausted(ctx, "events");
+            if failed > 0 {
+                restore::api_failed(&format!("{org_repo} issue events"));
+            }
+            return res;
         }
         let mut min_created_at = GoTimeValue::Now(gofmt::time_now());
         let mut max_created_at = GoTimeValue::Db(sh.recent_dt);
@@ -1502,6 +1545,8 @@ fn fetch_events(sh: &Shared<'_>, es: &EventsShared, filter: &EventsFilter, org_r
                     let pr_num = cfg_number;
                     let mut pr: Option<PullRequest> = None;
                     got = false;
+                    // tries that ended with a server, transport or unknown error
+                    let mut failed_pr = 0;
                     for tr in 0..ctx.max_ghapi_retry {
                         let (hint, rem) = match rate_gate(sh, tr, "Get PR", "PR", "PR") {
                             Gate::Proceed(h, r) => (h, r),
@@ -1524,7 +1569,8 @@ fn fetch_events(sh: &Shared<'_>, es: &EventsShared, filter: &EventsFilter, org_r
                         let err = r.error;
                         pr = r.value;
                         // bug 69: the message names the PR (number, issue id, event) instead of the bare repository config
-                        let res = handle_possible_error(err.as_ref(), &cfg_str, "PullRequests.Get");
+                        let res =
+                            classify_possible_error(err.as_ref(), &cfg_str, "PullRequests.Get");
                         if !res.is_empty() {
                             if res == NOT_FOUND || res == ISSUE_IS_DELETED {
                                 // bug 69: a deleted PR (404/410) is not a transient error: it was retried
@@ -1538,14 +1584,42 @@ fn fetch_events(sh: &Shared<'_>, es: &EventsShared, filter: &EventsFilter, org_r
                             if res == ABUSE {
                                 abuse_backoff(sh, tr, "get PR");
                             }
+                            if res == SERVER_ERROR || res == API_ERROR {
+                                failed_pr += 1;
+                                if !restore::api_retry_allowed() {
+                                    break;
+                                }
+                                restore::api_retry_wait(ctx, tr + 1);
+                            }
                             continue;
                         }
                         success_raise(sh, "get PR");
+                        if failed_pr > 0 {
+                            printf!(
+                                "Recovered (PullRequests.Get) for {} after {} retries\n",
+                                cfg_str,
+                                failed_pr
+                            );
+                        }
                         got = true;
                         break;
                     }
                     if !got {
-                        return retries_exhausted(ctx, "PR");
+                        if ctx.ghapi_error_is_fatal {
+                            retries_exhausted(ctx, "PR");
+                        }
+                        // The pull request is not synced in this run, its issue events (and everything
+                        // else of the repository) still are: giving the repository up here lost all its
+                        // older events
+                        printf!(
+                            "Error: getting the PR failed {} times, its events are kept: {}\n",
+                            ctx.max_ghapi_retry,
+                            cfg_str
+                        );
+                        if failed_pr > 0 {
+                            restore::api_failed(&format!("{org_repo} pull request {pr_num}"));
+                        }
+                        pr = None;
                     }
                     if let Some(pr) = pr {
                         es.prs
@@ -2294,4 +2368,10 @@ fn main() {
         }
     }
     printf!("Time: {}\n", format_go_duration(dt_start.elapsed()));
+    // Every pass ran, but what the GitHub API calls given up after all retries were getting is
+    // missing: say so and do not end with status 0
+    if let Some((line, _)) = restore::api_failures_line() {
+        printf!("{}\n", line);
+        std::process::exit(restore::API_FAILURES_EXIT_CODE);
+    }
 }

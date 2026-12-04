@@ -95,6 +95,11 @@ pub const ABUSE: &str = "abuse";
 pub const NOT_FOUND: &str = "not_found";
 pub const ISSUE_IS_DELETED: &str = "issue_is_deleted";
 pub const MOVED_PERMANENTLY: &str = "moved_permanently";
+/// Go `ServerError`: a GitHub API call failed in a way worth another try — an HTTP 5xx answer
+/// or no answer at all (`classify_possible_error`; `handle_possible_error` returns it for a 502).
+pub const SERVER_ERROR: &str = "server_error";
+/// Go `APIError`: any other GitHub API error that `classify_possible_error` has no rule for.
+pub const API_ERROR: &str = "api_error";
 pub const MERGED: &str = "merged";
 pub const INVALID_CATALOG_NAME: &str = "invalid_catalog_name";
 pub const NIL: &str = "(nil)";

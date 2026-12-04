@@ -165,6 +165,13 @@ const IssueIsDeleted string = "issue_is_deleted"
 // MovedPermanently - common constant string
 const MovedPermanently string = "moved_permanently"
 
+// ServerError - a GitHub API call failed in a way worth another try: an HTTP 5xx answer or no answer at all
+// (ClassifyPossibleError; HandlePossibleError returns it for a 502)
+const ServerError string = "server_error"
+
+// APIError - any other GitHub API error that ClassifyPossibleError has no rule for
+const APIError string = "api_error"
+
 // Merged - common constant string
 const Merged string = "merged"
 

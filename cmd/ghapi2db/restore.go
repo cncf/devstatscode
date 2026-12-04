@@ -311,8 +311,96 @@ func nameAt(c *sql.DB, ctx *lib.Ctx, orgRepo string, repoID int64, orgID interfa
 	return name, nameOrgID
 }
 
-// apiPage - true: process next page, false: skip repo; retries 403 abuse with backoff
+// apiFailuresExitCode - the exit status of a run that finished all its passes but lost at least one GitHub API
+// call after all retries (0: nothing was lost; 1 and 2: fatal errors)
+const apiFailuresExitCode = 3
+
+// apiFailuresShown - how many lost calls the final line names
+const apiFailuresShown = 10
+
+// apiFailuresPatience - after this many calls were given up in one run GitHub is not answering (or the run is
+// incomplete anyway): a failing call is not tried again from then on, so a run during a GitHub outage does not
+// wait through all the pauses for every call it makes
+const apiFailuresPatience = 10
+
+// The GitHub API calls that still failed after all retries: what they were getting is missing in this run
+var (
+	gAPIFailuresMtx sync.Mutex
+	gAPIFailed      []string
+)
+
+// apiFailed - remember a GitHub API call that was given up after all retries; the run goes on with everything
+// else and ends with apiFailuresExitCode
+func apiFailed(info string) {
+	gAPIFailuresMtx.Lock()
+	gAPIFailed = append(gAPIFailed, info)
+	failures := len(gAPIFailed)
+	gAPIFailuresMtx.Unlock()
+	if failures == apiFailuresPatience {
+		lib.Printf("ghapi2db: %d GitHub API calls failed after all retries, from now on a failing call is not tried again\n", failures)
+	}
+}
+
+// apiRetryAllowed - false when so many calls were given up in this run (apiFailuresPatience) that a failing call
+// is not tried again
+func apiRetryAllowed() bool {
+	gAPIFailuresMtx.Lock()
+	defer gAPIFailuresMtx.Unlock()
+	return len(gAPIFailed) < apiFailuresPatience
+}
+
+// apiFailuresLine - the final line about the calls given up ("" when there were none) and their number; the
+// calls are named in alphabetical order (the passes run in threads), the first apiFailuresShown of them
+func apiFailuresLine() (string, int) {
+	gAPIFailuresMtx.Lock()
+	defer gAPIFailuresMtx.Unlock()
+	failures := len(gAPIFailed)
+	if failures == 0 {
+		return "", 0
+	}
+	shown := append([]string{}, gAPIFailed...)
+	sort.Strings(shown)
+	more := ""
+	if failures > apiFailuresShown {
+		shown = shown[:apiFailuresShown]
+		more = fmt.Sprintf(" and %d more", failures-apiFailuresShown)
+	}
+	return fmt.Sprintf(
+		"ghapi2db: %d GitHub API call(s) failed after all retries, the data may be incomplete: %s%s",
+		failures, strings.Join(shown, "; "), more,
+	), failures
+}
+
+// apiRetryPause - the pause before the next try of a GitHub API call that failed with a server or transport
+// error: 2, 4, 8, ... seconds, never more than GHA2DB_MAX_GHAPI_WAIT (ctx.MaxGHAPIWaitSeconds); no pause after
+// the last try (try counts from 1)
+func apiRetryPause(ctx *lib.Ctx, try int) time.Duration {
+	if try >= ctx.MaxGHAPIRetry || try < 1 {
+		return 0
+	}
+	secs := ctx.MaxGHAPIWaitSeconds
+	if try < 30 && 1<<uint(try) < secs {
+		secs = 1 << uint(try)
+	}
+	if secs < 0 {
+		secs = 0
+	}
+	return time.Duration(secs) * time.Second
+}
+
+// apiRetryWait - sleep apiRetryPause
+func apiRetryWait(ctx *lib.Ctx, try int) {
+	if wait := apiRetryPause(ctx, try); wait > 0 {
+		time.Sleep(wait)
+	}
+}
+
+// apiPage - true: process next page, false: skip repo; retries 403 abuse with backoff; an HTTP 5xx answer, a 401
+// (GitHub answers "Bad credentials" for a good token now and then; another token is used on the next try) and a
+// call without any answer are tried again too (apiRetryWait, apiRetryAllowed), and what such errors make it give
+// up is remembered (apiFailed)
 func apiPage(ctx *lib.Ctx, info string, call func() (*github.Response, bool, error)) bool {
+	failed := 0
 	for try := 1; try <= ctx.MaxGHAPIRetry; try++ {
 		resp, more, err := call()
 		if resp != nil && (resp.StatusCode == 404 || resp.StatusCode == 410) {
@@ -357,6 +445,17 @@ func apiPage(ctx *lib.Ctx, info string, call func() (*github.Response, bool, err
 			time.Sleep(time.Duration(10*try) * time.Second)
 			continue
 		}
+		if resp != nil && (resp.StatusCode >= 500 || resp.StatusCode == 401) {
+			failed++
+			if !apiRetryAllowed() {
+				lib.Printf("%s: status %d, not tried again\n", info, resp.StatusCode)
+				apiFailed(info)
+				return false
+			}
+			lib.Printf("%s: status %d, retry %d/%d\n", info, resp.StatusCode, try, ctx.MaxGHAPIRetry)
+			apiRetryWait(ctx, try)
+			continue
+		}
 		if resp != nil && resp.StatusCode >= 400 {
 			lib.Printf("%s: status %d, skipping\n", info, resp.StatusCode)
 			return false
@@ -365,12 +464,31 @@ func apiPage(ctx *lib.Ctx, info string, call func() (*github.Response, bool, err
 			if ctx.GHAPIErrorIsFatal {
 				lib.FatalOnError(err)
 			}
+			if resp == nil {
+				failed++
+				if !apiRetryAllowed() {
+					lib.Printf("%s: error: %+v, not tried again\n", info, err)
+					apiFailed(info)
+					return false
+				}
+				lib.Printf("%s: error: %+v, retry %d/%d\n", info, err, try, ctx.MaxGHAPIRetry)
+				apiRetryWait(ctx, try)
+				continue
+			}
 			lib.Printf("%s: error: %+v, skipping\n", info, err)
 			return false
+		}
+		if failed > 0 {
+			lib.Printf("%s: recovered after %d retries\n", info, failed)
 		}
 		return more
 	}
 	lib.Printf("%s: giving up after %d retries\n", info, ctx.MaxGHAPIRetry)
+	// only what server, credentials or transport errors made us give up counts as lost (a plain 403 on every try
+	// is how GitHub answers for a repository it does not serve)
+	if failed > 0 {
+		apiFailed(info)
+	}
 	return false
 }
 
