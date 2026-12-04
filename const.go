@@ -47,10 +47,11 @@ const OpenDiggerMaxAgeHours int = 168
 // hours older than the newest hour processed (hours newer than the newest processed one are always requested)
 const OpenDiggerLookbackHours int = 168
 
-// LateDataHours - gha2db_sync: default for GHA2DB_LATE_DATA_HOURS. The tools of a sync add events for hours whose time
+// LateDataHours - gha2db_sync: default for GHA2DB_LATE_DATA_HOURS. Events and commits are added to hours whose time
 // series were already calculated (OpenDigger delivers pushes, branch events and review comments up to about 33 hours
 // late; ghapi2db, get_repos and reconcile_dbs restore events of earlier hours): the series are calculated again from
-// the oldest such hour, when it is at most this many hours before the newest calculated one
+// the oldest hour that holds other events or commits than it was calculated from, when it is at most this many hours
+// before the newest calculated one
 const LateDataHours int = 48
 
 // OpenDiggerTimeoutFactor - an OpenDigger hour is hundreds of MB: its answer has to start within the GH Archive time

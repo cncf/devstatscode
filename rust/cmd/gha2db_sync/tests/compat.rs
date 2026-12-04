@@ -3103,7 +3103,7 @@ fn late_lines(side: &Side) -> Vec<String> {
 
 fn late_detected(hours: usize, oldest: DateTime<Utc>) -> String {
     format!(
-        "Late data: {hours} already calculated hour(s) got new events or commits in this sync, the oldest is {}",
+        "Late data: {hours} already calculated hour(s) changed since their time series were calculated, the oldest is {}",
         late_ymdh(oldest)
     )
 }
@@ -3591,9 +3591,15 @@ fn late_data_queries_print_alike() {
                 || line.starts_with("insert into gha_computed(metric, dt) ")
                 || line == "select min(dt) from gha_computed where metric = $1"
                 || line == "delete from gha_computed where metric = $1"
+                || line.starts_with("select time, value from sevents_h ")
                 || (line == "select to_regclass($1)"
-                    && ["[1:gha_events ]", "[1:gha_commits ]", "[1:gha_computed ]"]
-                        .contains(&args));
+                    && [
+                        "[1:gha_events ]",
+                        "[1:gha_commits ]",
+                        "[1:gha_computed ]",
+                        "[1:sevents_h ]",
+                    ]
+                    .contains(&args));
             if query {
                 out.push(format!("{line} {args}"));
                 i += 2;
@@ -3619,11 +3625,14 @@ fn late_data_queries_print_alike() {
         format!("select date_trunc('hour', created_at), count(*) from gha_events where created_at >= $1 and created_at < $2 group by 1 {window}"),
         format!("select date_trunc('hour', dup_created_at), count(*) from gha_commits where dup_created_at >= $1 and dup_created_at < $2 group by 1 {window}"),
     ];
-    let mut expected: Vec<String> = Vec::new();
+    // the newest calculated hour is read from the same series table
+    let mut expected: Vec<String> = vec!["select to_regclass($1) [1:sevents_h ]".to_string()];
     // before the tools and after them
     expected.extend(counts.iter().cloned());
     expected.extend(counts.iter().cloned());
     expected.extend([
+        "select to_regclass($1) [1:sevents_h ]".to_string(),
+        format!("select time, value from sevents_h where time >= $1 and time < $2 {window}"),
         late_detected(1, late),
         format!(
             "insert into gha_computed(metric, dt) values($1, $2) on conflict do nothing [1:late_data 2:{} ]",
@@ -3713,5 +3722,159 @@ fn late_data_failures_are_reported_and_ignored() {
     );
     assert_eq!(series_period_from(&side), late_expected(now, None));
     assert!(stdout_lines(&side).contains(&"Sync success".to_string()));
+    assert_eq!(side.probe, late_none());
+}
+
+/// A point of the hourly events series (`sevents_h`): the number of events its hour held when
+/// the time series were calculated.
+fn series_point(case: Case, dt: DateTime<Utc>, value: i64) -> Case {
+    case.sql(&format!(
+        "insert into sevents_h(time, value) values('{}', {value})",
+        ts(dt)
+    ))
+}
+
+#[test]
+fn stale_series_point_is_late_data() {
+    // The hourly events series says what the time series were calculated from: an hour that
+    // holds other events now is late data although this sync changed nothing (rows added by a
+    // sync that failed before its metrics, or outside a sync)
+    let now = hour_start(now_wall());
+    let at = |hours: i64, minutes: i64| now - Dur::hours(hours) + Dur::minutes(minutes);
+    let case = late_case("lateseries", now)
+        // three events, calculated from one
+        .sql(&event_at(1, at(10, 0)))
+        .sql(&event_at(2, at(10, 20)))
+        .sql(&event_at(3, at(10, 59)));
+    let case = series_point(case, at(10, 0), 1)
+        // up to date
+        .sql(&event_at(4, at(9, 5)))
+        .sql(&event_at(5, at(9, 6)));
+    let case = series_point(case, at(9, 0), 2);
+    // nothing then, nothing now
+    let case = series_point(case, at(7, 0), 0);
+    let side = both(&case).unwrap();
+    assert_eq!(side.out.code(), 0, "{}", side.out.stderr_str());
+    assert_eq!(
+        late_lines(&side),
+        [late_detected(1, at(10, 0)), late_moved(at(10, 0), now)]
+    );
+    assert_eq!(
+        series_period_from(&side),
+        late_expected(now, Some(at(10, 0)))
+    );
+    assert_eq!(side.probe, late_none());
+
+    // events that were removed since: the point is above the count
+    let case = series_point(late_case("lateseriesgone", now), at(8, 0), 4);
+    let side = both(&case).unwrap();
+    assert_eq!(side.out.code(), 0, "{}", side.out.stderr_str());
+    assert_eq!(
+        late_lines(&side),
+        [late_detected(1, at(8, 0)), late_moved(at(8, 0), now)]
+    );
+    assert_eq!(side.probe, late_none());
+
+    // every point is up to date: nothing
+    let case = late_case("lateseriesok", now)
+        .sql(&event_at(1, at(10, 0)))
+        .sql(&event_at(2, at(3, 0)))
+        .sql(&commit_at("c1", at(3, 0)));
+    let case = series_point(series_point(case, at(10, 0), 1), at(3, 0), 1);
+    let side = both(&case).unwrap();
+    assert_eq!(side.out.code(), 0, "{}", side.out.stderr_str());
+    assert_eq!(late_lines(&side), Vec::<String>::new());
+    assert_eq!(series_period_from(&side), late_expected(now, None));
+    assert_eq!(side.probe, late_none());
+
+    // a point older than GHA2DB_LATE_DATA_HOURS is not looked at
+    let case = late_case("lateseriesold", now).sql(&event_at(1, at(49, 0)));
+    let case = series_point(case, at(49, 0), 5);
+    let side = both(&case).unwrap();
+    assert_eq!(late_lines(&side), Vec::<String>::new());
+    assert_eq!(side.probe, late_none());
+}
+
+#[test]
+fn stale_series_points_and_changes_of_this_sync_add_up() {
+    if no_psql() {
+        return;
+    }
+    // A commit added by this sync (the series does not hold commits) and a stale point
+    let now = hour_start(now_wall());
+    let at = |hours: i64| now - Dur::hours(hours);
+    let case = late_case("lateseriesboth", now)
+        .sql(&event_at(1, at(10)))
+        .sql(&event_at(2, at(10)))
+        .script("get_repos", adds(&[commit_at("c1", at(30))]));
+    let case = series_point(case, at(10), 1);
+    let side = both(&case).unwrap();
+    assert_eq!(side.out.code(), 0, "{}", side.out.stderr_str());
+    assert_eq!(
+        late_lines(&side),
+        [late_detected(2, at(30)), late_moved(at(30), now)]
+    );
+    assert_eq!(series_period_from(&side), late_expected(now, Some(at(30))));
+    assert_eq!(side.probe, late_none());
+
+    // an event added by this sync to an hour whose point was up to date: counted once
+    let case = late_case("lateseriesonce", now)
+        .sql(&event_at(1, at(10)))
+        .script("ghapi2db", adds(&[event_at(2, at(10))]));
+    let case = series_point(case, at(10), 1);
+    let side = both(&case).unwrap();
+    assert_eq!(
+        late_lines(&side),
+        [late_detected(1, at(10)), late_moved(at(10), now)]
+    );
+    assert_eq!(side.probe, late_none());
+}
+
+#[test]
+fn another_last_series_is_not_compared() {
+    // GHA2DB_LASTSERIES: only the default `events_h` is known to hold the events of the hour
+    let now = hour_start(now_wall());
+    let late = now - Dur::hours(10);
+    let case = late_case("lateotherseries", now)
+        .env("GHA2DB_LASTSERIES", "other_h")
+        .sql("create table sother_h(time timestamp primary key, period text not null default '', value bigint)")
+        .sql(&format!(
+            "insert into sother_h(time, value) values('{}', 1), ('{}', 1)",
+            ts(now),
+            ts(late)
+        ))
+        .sql(&event_at(1, late))
+        .sql(&event_at(2, late));
+    let case = series_point(case, late, 1);
+    let side = both(&case).unwrap();
+    assert_eq!(side.out.code(), 0, "{}", side.out.stderr_str());
+    assert_eq!(late_lines(&side), Vec::<String>::new());
+    assert_eq!(series_period_from(&side), late_expected(now, None));
+    assert_eq!(side.probe, late_none());
+}
+
+#[test]
+fn unreadable_series_falls_back_to_the_counts_before_the_tools() {
+    if no_psql() {
+        return;
+    }
+    // The series table has no `value` column: reported, the changes of this sync are still found
+    let now = hour_start(now_wall());
+    let late = now - Dur::hours(10);
+    let unreadable = "Late data: error reading the hourly events series: pq: column \"value\" does not exist, the hours are compared with their state before this sync".to_string();
+    let case = late_case("latebadseries", now)
+        .sql("alter table sevents_h rename column value to val")
+        .script("ghapi2db", adds(&[event_at(1, late)]));
+    let side = both(&case).unwrap();
+    assert_eq!(side.out.code(), 0, "{}", side.out.stderr_str());
+    assert_eq!(
+        late_lines(&side),
+        [
+            unreadable.clone(),
+            late_detected(1, late),
+            late_moved(late, now)
+        ]
+    );
+    assert_eq!(series_period_from(&side), late_expected(now, Some(late)));
     assert_eq!(side.probe, late_none());
 }

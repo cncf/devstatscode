@@ -282,7 +282,7 @@ pub struct Ctx {
     pub opendigger_url: String,
     /// From GHA2DB_SKIP_OPENDIGGER, gha2db tool, if set then only GH Archive is used (no OpenDigger hour is requested), default false
     pub skip_opendigger: bool,
-    /// From GHA2DB_LATE_DATA_HOURS, gha2db_sync tool, time series are calculated again from the oldest hour that got new events or commits in this sync when it is at most this many hours before the newest calculated hour, default 48 (LateDataHours), 0 = never (calculate from the newest calculated hour only)
+    /// From GHA2DB_LATE_DATA_HOURS, gha2db_sync tool, time series are calculated again from the oldest hour that holds other events or commits than its series were calculated from (late data) when it is at most this many hours before the newest calculated hour, default 48 (LateDataHours), 0 = never (calculate from the newest calculated hour only)
     pub late_data_hours: i64,
     /// From GHA2DB_MAXLOGAGE gha2db_sync tool, maximum age of devstats.gha_logs entries, default "1 week"
     pub clear_db_period: String,

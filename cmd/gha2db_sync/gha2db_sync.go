@@ -3,6 +3,7 @@ package main
 import (
 	"database/sql"
 	"fmt"
+	"math"
 	"math/rand"
 	"os"
 	"strconv"
@@ -257,9 +258,11 @@ func processEnvMap(in map[string]string, period string) (outMap map[string]strin
 // lateDataKey - 'gha_computed' marker: an hour that got new events or commits after its time series were calculated
 const lateDataKey = "late_data"
 
-// lateDataCounts - the number of events and commits of every hour in [from, to): what the time series of those
-// hours were calculated from. ok is false when the hours cannot be counted (no such tables, a failed query): the
-// time series are then calculated as before.
+// lateDataSeriesName - the default last series: its hourly points are the number of events of the hour
+const lateDataSeriesName = "events_h"
+
+// lateDataCounts - the number of events and commits every hour in [from, to) holds. ok is false when the hours
+// cannot be counted (no such tables, a failed query): the time series are then calculated as before.
 func lateDataCounts(con *sql.DB, ctx *lib.Ctx, from, to time.Time) (counts map[time.Time][2]int, ok bool) {
 	for _, table := range []string{"gha_events", "gha_commits", "gha_computed"} {
 		if !lib.TableExists(con, ctx, table) {
@@ -298,6 +301,69 @@ func lateDataCounts(con *sql.DB, ctx *lib.Ctx, from, to time.Time) (counts map[t
 		}
 	}
 	return counts, true
+}
+
+// lateDataSeries - the points of the hourly events series (s<LastSeries>) for the hours in [from, to): the number of
+// events their time series were calculated from. ok is false when there is nothing to compare with (the last
+// series is not the default one, no such table, a failed query): the counts before the tools of the sync are used.
+func lateDataSeries(con *sql.DB, ctx *lib.Ctx, from, to time.Time) (series map[time.Time]float64, ok bool) {
+	if ctx.LastSeries != lateDataSeriesName {
+		return nil, false
+	}
+	table := "s" + ctx.LastSeries
+	if !lib.TableExists(con, ctx, table) {
+		return nil, false
+	}
+	series = make(map[time.Time]float64)
+	read := func() error {
+		rows, err := lib.QuerySQL(con, ctx, "select time, value from "+table+" where time >= "+lib.NValue(1)+" and time < "+lib.NValue(2), lib.ToYMDHMSDate(from), lib.ToYMDHMSDate(to))
+		if err != nil {
+			return err
+		}
+		defer func() { _ = rows.Close() }()
+		for rows.Next() {
+			var (
+				hour  time.Time
+				value *float64
+			)
+			if err := rows.Scan(&hour, &value); err != nil {
+				return err
+			}
+			if value != nil {
+				series[lib.HourStart(hour)] = *value
+			}
+		}
+		return rows.Err()
+	}
+	if err := read(); err != nil {
+		lib.Printf("Late data: error reading the hourly events series: %v, the hours are compared with their state before this sync\n", err)
+		return nil, false
+	}
+	return series, true
+}
+
+// lateDataBaseline - what the time series of every hour were calculated from: the number of events is the point
+// of the hourly events series where the series has the hour (so rows added by an earlier sync that failed, or
+// outside a sync, are late data too), the number counted before the tools of this sync otherwise; the number of
+// commits is the one counted before the tools. A point that is not a whole number of events is not used.
+func lateDataBaseline(before map[time.Time][2]int, series map[time.Time]float64) map[time.Time][2]int {
+	baseline := make(map[time.Time][2]int, len(before)+len(series))
+	for hour, counts := range before {
+		baseline[hour] = counts
+	}
+	for hour, value := range series {
+		if !(value >= 0 && value <= 1e15) || value != math.Trunc(value) {
+			continue
+		}
+		counts := baseline[hour]
+		counts[0] = int(value)
+		if counts == [2]int{} {
+			delete(baseline, hour)
+		} else {
+			baseline[hour] = counts
+		}
+	}
+	return baseline
 }
 
 // lateDataOldest - the hours whose number of events or commits differs between two lateDataCounts results: how
@@ -509,12 +575,15 @@ func sync(ctx *lib.Ctx, args []string) {
 		lib.FatalOnError(err)
 
 		// Late data: gha2db (a late GH Archive or OpenDigger hour), get_repos, ghapi2db and reconcile_dbs add events
-		// and commits for hours whose time series are already calculated. The oldest such hour is remembered until
-		// the time series are calculated again from it (a sync that fails before that does not lose it).
+		// and commits for hours whose time series are already calculated. What the hours hold now is compared with
+		// what their time series were calculated from: the hourly events series, and the counts before the tools.
+		// The oldest hour that differs is remembered until the time series are calculated again from it (a sync
+		// that fails before that does not lose it).
 		if lateCounted {
 			if lateAfter, ok := lateDataCounts(con, ctx, lateLimit, lateTo); ok {
-				if oldest, hours := lateDataOldest(lateBefore, lateAfter); hours > 0 {
-					lib.Printf("Late data: %d already calculated hour(s) got new events or commits in this sync, the oldest is %s\n", hours, lib.ToYMDHDate(oldest))
+				lateSeries, _ := lateDataSeries(con, ctx, lateLimit, lateTo)
+				if oldest, hours := lateDataOldest(lateDataBaseline(lateBefore, lateSeries), lateAfter); hours > 0 {
+					lib.Printf("Late data: %d already calculated hour(s) changed since their time series were calculated, the oldest is %s\n", hours, lib.ToYMDHDate(oldest))
 					if _, err := lib.ExecSQL(con, ctx, lib.InsertIgnore("into gha_computed(metric, dt) "+lib.NValues(2)), lateDataKey, lib.ToYMDHMSDate(oldest)); err != nil {
 						lib.Printf("Late data: error remembering the hour: %v, time series are calculated as before\n", err)
 					}

@@ -9,10 +9,11 @@
 //!    metrics;
 //! 2. unless `GHA2DB_SKIPPDB`: old DB logs are cleared, then `gha2db`
 //!    (the new GHA hours), `get_repos` (commits of the new hours), `ghapi2db`
-//!    (non fatal) and `structure` (post-process SQLs) are run; when these
-//!    tools changed hours whose time series are already calculated (late
-//!    data, the last `GHA2DB_LATE_DATA_HOURS` hours are compared), the time
-//!    series of step 3 start at the oldest such hour;
+//!    (non fatal) and `structure` (post-process SQLs) are run; when hours
+//!    whose time series are already calculated hold other events or commits
+//!    than they were calculated from (late data, the last
+//!    `GHA2DB_LATE_DATA_HOURS` hours are compared), the time series of step 3
+//!    start at the oldest such hour;
 //! 3. unless `GHA2DB_SKIPTSDB`: `tags` (once a day, or with
 //!    `GHA2DB_RESETTSDB`), `columns` after tags, `annotations` (once a day),
 //!    then every metric of `metrics.yaml` for every period/aggregate that is
@@ -557,12 +558,16 @@ fn expand_metrics(ctx: &Ctx, all_metrics: Vec<Metric>) -> Vec<Metric> {
 /// time series were calculated.
 const LATE_DATA_KEY: &str = "late_data";
 
+/// Go `lateDataSeriesName`: the default last series — its hourly points are the number of
+/// events of the hour.
+const LATE_DATA_SERIES_NAME: &str = "events_h";
+
 /// The number of events and commits of an hour (Go `[2]int`).
 type LateCounts = BTreeMap<DateTime<Utc>, [i64; 2]>;
 
-/// Go `lateDataCounts`: the number of events and commits of every hour in `[from, to)` — what
-/// the time series of those hours were calculated from. `None` when the hours cannot be counted
-/// (no such tables, a failed query): the time series are then calculated as before.
+/// Go `lateDataCounts`: the number of events and commits every hour in `[from, to)` holds.
+/// `None` when the hours cannot be counted (no such tables, a failed query): the time series
+/// are then calculated as before.
 fn late_data_counts(
     con: &PgConn,
     ctx: &Ctx,
@@ -611,6 +616,83 @@ fn late_data_counts(
         }
     }
     Some(counts)
+}
+
+/// Go `lateDataSeries`: the points of the hourly events series (`s<LastSeries>`) for the hours
+/// in `[from, to)` — the number of events their time series were calculated from. `None` when
+/// there is nothing to compare with (the last series is not the default one, no such table, a
+/// failed query): the counts before the tools of the sync are used.
+fn late_data_series(
+    con: &PgConn,
+    ctx: &Ctx,
+    from: DateTime<Utc>,
+    to: DateTime<Utc>,
+) -> Option<BTreeMap<DateTime<Utc>, f64>> {
+    if ctx.last_series != LATE_DATA_SERIES_NAME {
+        return None;
+    }
+    let table = format!("s{}", ctx.last_series);
+    if !table_exists(con, ctx, &table) {
+        return None;
+    }
+    let mut series: BTreeMap<DateTime<Utc>, f64> = BTreeMap::new();
+    let mut read = || -> Result<(), PgError> {
+        let mut rows = query_sql(
+            con,
+            ctx,
+            &format!(
+                "select time, value from {table} where time >= {} and time < {}",
+                n_value(1),
+                n_value(2)
+            ),
+            &[
+                SqlArg::from(gotime::to_ymdhms_date(from)),
+                SqlArg::from(gotime::to_ymdhms_date(to)),
+            ],
+        )?;
+        while rows.next() {
+            let mut hour = DateTime::<Utc>::default();
+            let mut value: Option<f64> = None;
+            rows.scan(&mut [&mut hour, &mut value])?;
+            if let Some(value) = value {
+                series.insert(gotime::hour_start(hour), value);
+            }
+        }
+        rows.err()
+    };
+    if let Err(err) = read() {
+        printf!(
+            "Late data: error reading the hourly events series: {}, the hours are compared with their state before this sync\n",
+            err
+        );
+        return None;
+    }
+    Some(series)
+}
+
+/// Go `lateDataBaseline`: what the time series of every hour were calculated from — the number
+/// of events is the point of the hourly events series where the series has the hour (so rows
+/// added by an earlier sync that failed, or outside a sync, are late data too), the number
+/// counted before the tools of this sync otherwise; the number of commits is the one counted
+/// before the tools. A point that is not a whole number of events is not used.
+fn late_data_baseline(
+    before: &LateCounts,
+    series: Option<&BTreeMap<DateTime<Utc>, f64>>,
+) -> LateCounts {
+    let mut baseline = before.clone();
+    for (hour, value) in series.into_iter().flatten() {
+        if !(*value >= 0.0 && *value <= 1e15) || *value != value.trunc() {
+            continue;
+        }
+        let mut counts = baseline.get(hour).copied().unwrap_or([0, 0]);
+        counts[0] = *value as i64;
+        if counts == [0, 0] {
+            baseline.remove(hour);
+        } else {
+            baseline.insert(*hour, counts);
+        }
+    }
+    baseline
 }
 
 /// Go `lateDataOldest`: the hours whose number of events or commits differs between two
@@ -802,13 +884,18 @@ fn sync(ctx: &mut Ctx, args: &[String]) {
         fatal_on_err(res);
 
         // Late data: gha2db (a late GH Archive or OpenDigger hour), get_repos, ghapi2db and reconcile_dbs add events
-        // and commits for hours whose time series are already calculated. The oldest such hour is remembered until
-        // the time series are calculated again from it (a sync that fails before that does not lose it).
+        // and commits for hours whose time series are already calculated. What the hours hold now is compared with
+        // what their time series were calculated from: the hourly events series, and the counts before the tools.
+        // The oldest hour that differs is remembered until the time series are calculated again from it (a sync
+        // that fails before that does not lose it).
         if let Some(before) = &late_before {
             if let Some(after) = late_data_counts(&con, ctx, late_limit, late_to) {
-                if let (Some(oldest), hours) = late_data_oldest(before, &after) {
+                let late_series = late_data_series(&con, ctx, late_limit, late_to);
+                if let (Some(oldest), hours) =
+                    late_data_oldest(&late_data_baseline(before, late_series.as_ref()), &after)
+                {
                     printf!(
-                        "Late data: {} already calculated hour(s) got new events or commits in this sync, the oldest is {}\n",
+                        "Late data: {} already calculated hour(s) changed since their time series were calculated, the oldest is {}\n",
                         hours,
                         gotime::to_ymdh_date(oldest)
                     );
@@ -1597,6 +1684,95 @@ mod tests {
         }
     }
 
+    /// What the time series of every hour were calculated from: the hourly events series where
+    /// it has the hour (the cases of Go `TestLateDataBaseline`).
+    #[test]
+    fn late_data_baseline_uses_the_series() {
+        let h = |day: u32, hour: u32| Utc.with_ymd_and_hms(2026, 12, day, hour, 0, 0).unwrap();
+        type Rows = Vec<(DateTime<Utc>, [i64; 2])>;
+        type Points = Vec<(DateTime<Utc>, f64)>;
+        // name, counts before the tools, series points, expected baseline
+        type Case = (&'static str, Rows, Option<Points>, Rows);
+        let counts = |rows: &Rows| rows.iter().copied().collect::<LateCounts>();
+        let cases: Vec<Case> = vec![
+            ("nothing", vec![], None, vec![]),
+            (
+                "no series: the counts before the tools",
+                vec![(h(3, 5), [10, 2])],
+                None,
+                vec![(h(3, 5), [10, 2])],
+            ),
+            (
+                "empty series: the counts before the tools",
+                vec![(h(3, 5), [10, 2])],
+                Some(vec![]),
+                vec![(h(3, 5), [10, 2])],
+            ),
+            (
+                "the series point replaces the events, the commits stay",
+                vec![(h(3, 5), [10, 2]), (h(3, 6), [4, 0])],
+                Some(vec![(h(3, 5), 7.0)]),
+                vec![(h(3, 5), [7, 2]), (h(3, 6), [4, 0])],
+            ),
+            (
+                "an hour the tables did not hold before",
+                vec![(h(3, 6), [4, 0])],
+                Some(vec![(h(3, 4), 3.0)]),
+                vec![(h(3, 4), [3, 0]), (h(3, 6), [4, 0])],
+            ),
+            (
+                "a point of zero events: commits only, or no hour at all",
+                vec![(h(3, 5), [10, 2]), (h(3, 6), [4, 0])],
+                Some(vec![(h(3, 5), 0.0), (h(3, 6), 0.0), (h(3, 7), 0.0)]),
+                vec![(h(3, 5), [0, 2])],
+            ),
+            (
+                "points that are not a number of events are not used",
+                vec![(h(3, 5), [10, 2])],
+                Some(vec![
+                    (h(3, 5), 7.5),
+                    (h(3, 6), -1.0),
+                    (h(3, 7), f64::NAN),
+                    (h(3, 8), f64::INFINITY),
+                    (h(3, 9), 1e16),
+                ]),
+                vec![(h(3, 5), [10, 2])],
+            ),
+        ];
+        for (index, (name, before, series, expected)) in cases.iter().enumerate() {
+            let series = series
+                .as_ref()
+                .map(|points| points.iter().copied().collect::<BTreeMap<_, _>>());
+            assert_eq!(
+                late_data_baseline(&counts(before), series.as_ref()),
+                counts(expected),
+                "test number {} ({name})",
+                index + 1
+            );
+        }
+        // A stale point makes its hour late data although nothing changed in this sync; an up
+        // to date one does not
+        let before = counts(&vec![
+            (h(3, 5), [10, 2]),
+            (h(3, 6), [4, 0]),
+            (h(3, 7), [1, 1]),
+        ]);
+        let after = before.clone();
+        let series: BTreeMap<DateTime<Utc>, f64> = [
+            (h(3, 5), 10.0),
+            (h(3, 6), 3.0),
+            (h(3, 7), 1.0),
+            (h(3, 8), 2.0),
+            (h(3, 9), 0.0),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(
+            late_data_oldest(&late_data_baseline(&before, Some(&series)), &after),
+            (Some(h(3, 6)), 2)
+        );
+    }
+
     /// The events and commits of every hour of a window, counted in a database (the cases of
     /// Go `TestLateDataCounts`).
     #[test]
@@ -1662,6 +1838,43 @@ mod tests {
         assert_eq!(after, expected);
         assert_eq!(late_data_oldest(&before, &after), (Some(h(3, 2)), 3));
         assert_eq!(late_data_oldest(&after, &after), (None, 0));
+
+        // The hourly events series: nothing to compare with until its table exists, and never
+        // for another last series
+        assert_eq!(late_data_series(&con, &db.ctx, from, to), None);
+        db.exec(
+            "create table sevents_h(time timestamp not null, period text not null default '', value double precision, primary key(time, period)); \
+             insert into sevents_h(time, period, value) values \
+             ('2026-12-02 05:00:00', 'h', 9), ('2026-12-02 06:00:00', 'h', 1), ('2026-12-03 02:00:00', 'h', 0), \
+             ('2026-12-03 05:00:00', 'h', 2), ('2026-12-03 06:00:00', 'h', 1), ('2026-12-03 07:00:00', 'h', null), \
+             ('2026-12-03 09:00:00', 'h', 0), ('2026-12-04 06:00:00', 'h', 5)",
+        );
+        let series = late_data_series(&con, &db.ctx, from, to).unwrap();
+        let expected: BTreeMap<DateTime<Utc>, f64> = [
+            (h(2, 6), 1.0),
+            (h(3, 2), 0.0),
+            (h(3, 5), 2.0),
+            (h(3, 6), 1.0),
+            (h(3, 9), 0.0),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(series, expected);
+        // The series was calculated from the first state: against it the hours 02 (event added)
+        // and 06 (event removed) differ, hour 05 does not (only a commit was added, which the
+        // series does not hold)
+        assert_eq!(
+            late_data_oldest(&late_data_baseline(&after, Some(&series)), &after),
+            (Some(h(3, 2)), 2)
+        );
+        // ... and with the counts before the tools the added commit is seen too
+        assert_eq!(
+            late_data_oldest(&late_data_baseline(&before, Some(&series)), &after),
+            (Some(h(3, 2)), 3)
+        );
+        let mut other = db.ctx.clone();
+        other.last_series = "other_h".to_string();
+        assert_eq!(late_data_series(&con, &other, from, to), None);
         con.close();
     }
 

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"math"
 	"os"
 	"reflect"
 	"testing"
@@ -78,6 +79,59 @@ func TestLateDataOldest(t *testing.T) {
 	}
 }
 
+// What the time series of every hour were calculated from: the hourly events series where it has the hour
+func TestLateDataBaseline(t *testing.T) {
+	h := func(day, hour int) time.Time { return time.Date(2026, 12, day, hour, 0, 0, 0, time.UTC) }
+	type counts = map[time.Time][2]int
+	type series = map[time.Time]float64
+	var testCases = []struct {
+		name     string
+		before   counts
+		series   series
+		expected counts
+	}{
+		{"nothing", counts{}, nil, counts{}},
+		{"no series: the counts before the tools", counts{h(3, 5): {10, 2}}, nil, counts{h(3, 5): {10, 2}}},
+		{"empty series: the counts before the tools", counts{h(3, 5): {10, 2}}, series{}, counts{h(3, 5): {10, 2}}},
+		{
+			"the series point replaces the events, the commits stay",
+			counts{h(3, 5): {10, 2}, h(3, 6): {4, 0}},
+			series{h(3, 5): 7},
+			counts{h(3, 5): {7, 2}, h(3, 6): {4, 0}},
+		},
+		{
+			"an hour the tables did not hold before",
+			counts{h(3, 6): {4, 0}},
+			series{h(3, 4): 3},
+			counts{h(3, 4): {3, 0}, h(3, 6): {4, 0}},
+		},
+		{
+			"a point of zero events: commits only, or no hour at all",
+			counts{h(3, 5): {10, 2}, h(3, 6): {4, 0}},
+			series{h(3, 5): 0, h(3, 6): 0, h(3, 7): 0},
+			counts{h(3, 5): {0, 2}},
+		},
+		{
+			"points that are not a number of events are not used",
+			counts{h(3, 5): {10, 2}},
+			series{h(3, 5): 7.5, h(3, 6): -1, h(3, 7): math.NaN(), h(3, 8): math.Inf(1), h(3, 9): 1e16},
+			counts{h(3, 5): {10, 2}},
+		},
+	}
+	for index, test := range testCases {
+		got := lateDataBaseline(test.before, test.series)
+		if !reflect.DeepEqual(got, test.expected) {
+			t.Errorf("test number %d (%s): expected %v, got %v", index+1, test.name, test.expected, got)
+		}
+	}
+	// A stale point makes its hour late data although nothing changed in this sync; an up to date one does not
+	before := counts{h(3, 5): {10, 2}, h(3, 6): {4, 0}, h(3, 7): {1, 1}}
+	after := counts{h(3, 5): {10, 2}, h(3, 6): {4, 0}, h(3, 7): {1, 1}}
+	if oldest, hours := lateDataOldest(lateDataBaseline(before, series{h(3, 5): 10, h(3, 6): 3, h(3, 7): 1, h(3, 8): 2, h(3, 9): 0}), after); !oldest.Equal(h(3, 6)) || hours != 2 {
+		t.Errorf("expected 2 changed hours, the oldest %v, got %d, %v", h(3, 6), hours, oldest)
+	}
+}
+
 // The events and commits of every hour of a window, counted in a database
 // Needs the test PostgreSQL server: PG_DB=dbtest (and PG_PASS), like 'make dbtest'
 func TestLateDataCounts(t *testing.T) {
@@ -151,5 +205,37 @@ func TestLateDataCounts(t *testing.T) {
 	}
 	if oldest, hours := lateDataOldest(after, after); !oldest.IsZero() || hours != 0 {
 		t.Errorf("expected no changed hour, got %d, %v", hours, oldest)
+	}
+
+	// The hourly events series: nothing to compare with until its table exists, and never for another last series
+	if series, ok := lateDataSeries(con, &ctx, from, to); ok || series != nil {
+		t.Fatalf("no series table: expected nothing, got %v, %v", series, ok)
+	}
+	lib.ExecSQLWithErr(
+		con,
+		&ctx,
+		"create table sevents_h(time timestamp not null, period text not null default '', value double precision, primary key(time, period)); "+
+			"insert into sevents_h(time, period, value) values "+
+			"('2026-12-02 05:00:00', 'h', 9), ('2026-12-02 06:00:00', 'h', 1), ('2026-12-03 02:00:00', 'h', 0), "+
+			"('2026-12-03 05:00:00', 'h', 2), ('2026-12-03 06:00:00', 'h', 1), ('2026-12-03 07:00:00', 'h', null), "+
+			"('2026-12-03 09:00:00', 'h', 0), ('2026-12-04 06:00:00', 'h', 5)",
+	)
+	series, ok := lateDataSeries(con, &ctx, from, to)
+	expectedSeries := map[time.Time]float64{h(2, 6): 1, h(3, 2): 0, h(3, 5): 2, h(3, 6): 1, h(3, 9): 0}
+	if !ok || !reflect.DeepEqual(series, expectedSeries) {
+		t.Fatalf("expected %v, got %v, %v", expectedSeries, series, ok)
+	}
+	// The series was calculated from the first state: against it the hours 02 (event added) and 06 (event removed)
+	// differ, hour 05 does not (only a commit was added, which the series does not hold)
+	if oldest, hours := lateDataOldest(lateDataBaseline(after, series), after); !oldest.Equal(h(3, 2)) || hours != 2 {
+		t.Errorf("expected 2 changed hours, the oldest %v, got %d, %v", h(3, 2), hours, oldest)
+	}
+	// ... and with the counts before the tools the added commit is seen too
+	if oldest, hours := lateDataOldest(lateDataBaseline(before, series), after); !oldest.Equal(h(3, 2)) || hours != 3 {
+		t.Errorf("expected 3 changed hours, the oldest %v, got %d, %v", h(3, 2), hours, oldest)
+	}
+	ctx.LastSeries = "other_h"
+	if series, ok := lateDataSeries(con, &ctx, from, to); ok || series != nil {
+		t.Fatalf("another last series: expected nothing, got %v, %v", series, ok)
 	}
 }
