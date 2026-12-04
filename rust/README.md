@@ -35,7 +35,7 @@ the difference.
 | `annotations` | `cmd/annotations` | `cmd/annotations` | 5 / 73 (PostgreSQL + git) |
 | `get_repos`  | `cmd/get_repos`   | `cmd/get_repos`   | 4 / 155 (PostgreSQL + git) |
 | `sync_issues` | `cmd/sync_issues` | `cmd/sync_issues` | 10 / 53 (PostgreSQL + fake GitHub API) |
-| `ghapi2db`   | `cmd/ghapi2db`    | `cmd/ghapi2db`    | 10 / 163 (PostgreSQL + fake GitHub REST/GraphQL API) |
+| `ghapi2db`   | `cmd/ghapi2db`    | `cmd/ghapi2db`    | 10 / 164 (PostgreSQL + fake GitHub REST/GraphQL API) |
 | `gha2db`     | `cmd/gha2db`      | `cmd/gha2db`      | 5 (+9 lib) / 60 (PostgreSQL + fake GH Archive) |
 | `api`        | `cmd/api`         | `cmd/api`         | 10 / 17 scenarios ≈ 330 requests (HTTP servers + PostgreSQL) |
 
@@ -1679,7 +1679,8 @@ one collation-dependent case is ignored on non-glibc PostgreSQL servers.
       `error: ..., skipping`: the rest of that repository's pass was skipped).
     * A call that still fails is given up and the run goes on with everything
       else. A pull request that cannot be read no longer ends its repository
-      (`Error: getting the PR failed N times, its events are kept: <cfg>`).
+      (`Error: getting the PR failed N times, its events are kept: <cfg>`) and
+      is not asked for again for its next events in the same run.
       The last line of the run names what was lost: `ghapi2db: N GitHub API
       call(s) failed after all retries, the data may be incomplete: <the first
       10 in alphabetical order> and M more`, and the exit status is 3.
@@ -1693,7 +1694,7 @@ one collation-dependent case is ignored on non-glibc PostgreSQL servers.
     * Not changed: rate limit and abuse handling, a plain 403, other 4xx in
       `apiPage` (`status N, skipping`), licenses and languages, GraphQL (stars,
       heartbeat), and `sync_issues` (it still uses `HandlePossibleError`).
-  * Go⇄Rust tests: `cmd/ghapi2db/tests/compat.rs` — 163 scenarios, each side on
+  * Go⇄Rust tests: `cmd/ghapi2db/tests/compat.rs` — 164 scenarios, each side on
     a scratch database (`full_structure.sql` + seeded events/repos/actors)
     against its own scripted fake GitHub REST + GraphQL server: skip-all;
     licenses (found / not found / already set / force / debug `Stringify`
@@ -1706,7 +1707,7 @@ one collation-dependent case is ignored on non-glibc PostgreSQL servers.
     skip issues or PRs, 404 repo, abuse then ok, server errors exhausting
     retries / fatal, GitHub API failures (503 then the page in the events,
     commits and restore passes, a pull request given up while the other events
-    are kept, one repository failing while the others are synced, no answer and
+    are kept and asked for once, one repository failing while the others are synced, no answer and
     unknown errors, 401, the number 301 in a URL, a failed pass followed by all
     the others, the limit of ten lost calls), low points wait then abort, PR fetch
     errors, GitHub debug output, MT with many repos); rate limits cache (one
