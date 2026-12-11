@@ -9,8 +9,6 @@ import (
 	"time"
 )
 
-var ()
-
 // IntervalHours - return number of hour from for a given interval
 func IntervalHours(period string) string {
 	ary := strings.Split(period, " ")

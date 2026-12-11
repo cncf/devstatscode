@@ -6,7 +6,7 @@ require (
 	github.com/google/go-github/v38 v38.1.0
 	github.com/json-iterator/go v1.1.12
 	github.com/lib/pq v1.10.9
-	github.com/mattn/go-sqlite3 v1.14.22
+	github.com/mattn/go-sqlite3 v1.14.53
 	github.com/rs/cors v1.11.0
 	golang.org/x/oauth2 v0.20.0
 	golang.org/x/text v0.22.0

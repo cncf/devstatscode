@@ -76,7 +76,6 @@ func scanJSONValues(seg []byte) (chunks []JSONChunk) {
 		}
 		chunks = append(chunks, JSONChunk{Bytes: value})
 	}
-	return
 }
 
 // RecoverJSONChunks - splits a damaged line into chunks: NUL runs separate

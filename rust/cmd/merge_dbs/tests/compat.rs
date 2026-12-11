@@ -463,6 +463,26 @@ struct Side {
     out: Outcome,
 }
 
+/// A time-based progress line (`2/6 (33.333%), ETA: …`, `lib.ProgressInfo`): a tool prints it only
+/// when a step takes long enough, so whether it appears depends on the load of the machine
+/// (`parallel_clamps` failed on it once, 2026-12-11) and it is not part of the comparison.
+fn is_progress_line(l: &str) -> bool {
+    let Some((head, _)) = l.split_once("%), ETA: ") else {
+        return false;
+    };
+    let Some((count, perc)) = head.split_once(" (") else {
+        return false;
+    };
+    let Some((i, n)) = count.split_once('/') else {
+        return false;
+    };
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    digits(i)
+        && digits(n)
+        && !perc.is_empty()
+        && perc.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+}
+
 impl Side {
     fn mask(&self, s: &str) -> String {
         s.replace(&self.prefix, "<dbs>_")
@@ -473,6 +493,7 @@ impl Side {
         let mut lines: Vec<String> = self
             .mask(&mask_go_durations(&self.out.stdout_str()))
             .lines()
+            .filter(|l| !is_progress_line(l))
             .map(|l| {
                 // The arguments of the banner's `gha_logs` insert carry
                 // `time.Now()` (Go with the monotonic reading).
@@ -1836,4 +1857,27 @@ fn seed_covers_every_merged_table() {
         .contains("(1, 'org1'), (2, 'org2'), (3, 'org3'), (4, 'org4'), (5, 'org5'), (6, 'org6')"));
     assert!(seed_sql(2)
         .contains("(4, 'org4'), (5, 'org5'), (6, 'org6'), (7, 'org7'), (8, 'org8'), (9, 'org9')"));
+}
+
+#[test]
+fn progress_lines_are_not_compared() {
+    // The lines of the run that made `parallel_clamps` fail under load (2026-12-11): only the
+    // Rust side was slow enough to print progress.
+    for l in [
+        "2/6 (33.333%), ETA: 2026-12-11 07:59:26.062134637 +0000 UTC: 1st pass: table #0 gha_orgs, DB #0 dbtest_merge_parclamp2_rs_i1",
+        "3/6 (50.000%), ETA: 2026-12-11 07:59:36.856189788 +0000 UTC: 1st pass: table #0 gha_orgs, DB #0 <dbs>_i1",
+        "10/12 (83.333%), ETA: 2026-12-11 08:00:10 +0000 UTC",
+    ] {
+        assert!(is_progress_line(l), "{l}");
+    }
+    for l in [
+        "1st pass: start table: #0: gha_orgs, DB #0: dbtest_merge_parclamp2_go_i1, rows: 6...",
+        "1st pass: done table: #0: gha_orgs, all rows: 12, inserted: 9, collisions: 3 (25.000%)",
+        "merge_dbs: PARALLEL=100 is above maximum, using 16",
+        "x/6 (33.333%), ETA: now",
+        "2/6 (abc%), ETA: now",
+        "",
+    ] {
+        assert!(!is_progress_line(l), "{l}");
+    }
 }
