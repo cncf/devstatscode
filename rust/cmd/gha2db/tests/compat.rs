@@ -148,6 +148,8 @@ struct Case {
     runs: Vec<Vec<String>>,
     env: Vec<(&'static str, &'static str)>,
     seed: Vec<String>,
+    /// SQL executed on the database just before a run (run index, SQL).
+    before_run: Vec<(usize, String)>,
     affs: bool,
     affs_seed: Vec<String>,
     hours: Vec<(String, Vec<Archive>)>,
@@ -176,6 +178,7 @@ impl Case {
             runs: Vec::new(),
             env: Vec::new(),
             seed: Vec::new(),
+            before_run: Vec::new(),
             affs: false,
             affs_seed: Vec::new(),
             hours: Vec::new(),
@@ -208,6 +211,12 @@ impl Case {
 
     fn seed(mut self, sql: &str) -> Self {
         self.seed.push(sql.to_string());
+        self
+    }
+
+    /// Execute `sql` on the database just before run `run` (0 = the first run).
+    fn before_run(mut self, run: usize, sql: &str) -> Self {
+        self.before_run.push((run, sql.to_string()));
         self
     }
 
@@ -574,7 +583,10 @@ fn run_side(bin: &Path, case: &Case, suffix: &str) -> Option<Side> {
     let data_dir = leak(&format!("{}/", dir.path().to_string_lossy()));
     let bin_str = bin.to_string_lossy().to_string();
     let mut outs = Vec::new();
-    for args in &case.runs {
+    for (i, args) in case.runs.iter().enumerate() {
+        for (_, sql) in case.before_run.iter().filter(|(run, _)| *run == i) {
+            db.exec(sql);
+        }
         let mut inv = Invocation::new().cwd(dir.path());
         for (k, v) in db.env() {
             inv = inv.env(k, v);
@@ -4415,4 +4427,216 @@ fn commit_id_columns_only_narrow_ones_are_widened() {
             assert!(l.ends_with(" 40 40"), "{stored:#?}");
         }
     });
+}
+
+// ---------------------------------------------------------------------------
+// One event = one transaction
+// ---------------------------------------------------------------------------
+
+/// The first event of the hour whose comment is longer than `limit` characters: its position
+/// in the hour and its `id` (pre-2015 events have none).
+fn first_long_comment(lines: &[String], limit: usize) -> (usize, String) {
+    lines
+        .iter()
+        .enumerate()
+        .find_map(|(i, l)| {
+            let ev: serde_json::Value = serde_json::from_str(l).unwrap();
+            let body = ev["payload"]["comment"]["body"].as_str()?;
+            (body.chars().count() > limit)
+                .then(|| (i, ev["id"].as_str().unwrap_or_default().to_string()))
+        })
+        .expect("no comment longer than the limit")
+}
+
+/// `table=rows` of every table that has rows of this event.
+fn event_rows(s: &Side, id: &str) -> Vec<String> {
+    let mut v = Vec::new();
+    for t in s.column(
+        "select table_name::text from information_schema.columns \
+         where table_schema = 'public' and column_name = 'event_id' order by 1",
+    ) {
+        let n = s.count(&format!(
+            "select count(*) from \"{t}\" where event_id = {id}"
+        ));
+        if n > 0 {
+            v.push(format!("{t}={n}"));
+        }
+    }
+    let n = s.count(&format!("select count(*) from gha_events where id = {id}"));
+    if n > 0 {
+        v.push(format!("gha_events={n}"));
+    }
+    v
+}
+
+const EVENTS_WITHOUT_PAYLOAD: &str = "select count(*) from gha_events e where not exists \
+     (select 1 from gha_payloads p where p.event_id = e.id)";
+
+/// A run dies in the middle of an event (its comment does not fit `gha_comments.body`, narrowed
+/// to `limit` characters): the events before it are stored, nothing of that event is. The
+/// column is repaired and the next run stores the event and the rest of the hour: the database
+/// is the one a run that never failed leaves (one organization id apart in the pre-2015 format,
+/// see below). `half_written` counts the events that have their first rows without the later
+/// ones, `old` is the pre-2015 format.
+fn event_transaction(
+    names: [&'static str; 3],
+    hour: &str,
+    lines: Vec<String>,
+    old: bool,
+    limit: usize,
+    half_written: &str,
+) -> Option<()> {
+    let narrow = format!("alter table gha_comments alter column body type varchar({limit})");
+    let (pos, id) = first_long_comment(&lines, limit);
+    assert!(pos > 0 && pos + 1 < lines.len(), "{pos} of {}", lines.len());
+    let (day, h) = hour.rsplit_once('-').unwrap();
+    let args = [day, h, day, h];
+    let error = format!("Error: 'pq: value too long for type character varying({limit})'");
+    let case = |name: &'static str| {
+        let c = Case::new(name).hour(hour, vec![Archive::lines(&lines)]);
+        if old {
+            c.env("GHA2DB_OLDFMT", "1")
+        } else {
+            c
+        }
+    };
+
+    // The failing run alone
+    let failed = check(case(names[0]).seed(&narrow).args(&args));
+    both(&failed, |s| {
+        assert_eq!(s.code(0), Some(2));
+        assert_eq!(s.errors(0), vec![error.clone()]);
+        assert_eq!(s.count_prefix(0, "Parsed: "), 0);
+        // the transaction of the failing event wrote rows before it failed: nothing of them is left
+        assert!(s
+            .lines(0)
+            .iter()
+            .any(|l| l.starts_with("insert into gha_comments(")));
+        assert_eq!(s.count(half_written), 0, "half written events");
+        if old {
+            // pre-2015 events have no id; the event without a payload is stored (its event row alone)
+            assert_eq!(s.count(EVENTS_WITHOUT_PAYLOAD), 1);
+        } else {
+            // every line of the hour is an event of the project: the events before the failing one
+            assert_eq!(s.count("select count(*) from gha_events"), pos as i64);
+            assert_eq!(event_rows(s, &id), Vec::<String>::new());
+        }
+    });
+    let stored = {
+        let (go, rs) = failed.as_ref()?;
+        let n = go.count("select count(*) from gha_events");
+        assert_eq!(n, rs.count("select count(*) from gha_events"));
+        assert!(n > 0);
+        n
+    };
+
+    // The failing run, the repair, the next run - and a run that never failed
+    let repaired = check(
+        case(names[1])
+            .seed(&narrow)
+            .before_run(1, "alter table gha_comments alter column body type text")
+            .args(&args)
+            .args(&args),
+    );
+    let clean = check(case(names[2]).args(&args));
+    let ((go, rs), (clean_go, clean_rs)) = (repaired?, clean?);
+    for (s, c) in [(&go, &clean_go), (&rs, &clean_rs)] {
+        assert_eq!(s.code(0), Some(2));
+        assert_eq!(s.errors(0), vec![error.clone()]);
+        assert_eq!(s.code(1), Some(0));
+        assert!(s.errors(1).is_empty());
+        assert_eq!(c.code(0), Some(0));
+        // the next run stores the failing event and the events after it (a pre-2015 event
+        // without a payload is stored and not counted as written)
+        let total = c.count("select count(*) from gha_events");
+        assert!(total > stored, "{total} {stored}");
+        let without = c.count(EVENTS_WITHOUT_PAYLOAD);
+        assert_eq!(without > 0, old);
+        let parsed = |s: &Side, run: usize, written: i64| {
+            let lines = s.lines(run);
+            let l = lines
+                .iter()
+                .find(|l| l.starts_with("Parsed: "))
+                .unwrap_or_else(|| panic!("no Parsed line: {lines:#?}"));
+            assert!(l.ends_with(&format!(" matching, events {written}")), "{l}");
+        };
+        parsed(c, 0, total - without);
+        parsed(s, 1, total - stored - (without - i64::from(old)));
+        assert_eq!(s.count(half_written), 0, "half written events");
+        assert_eq!(s.count(EVENTS_WITHOUT_PAYLOAD), without);
+        if !old {
+            assert!(!event_rows(s, &id).is_empty());
+            assert_eq!(event_rows(s, &id), event_rows(c, &id));
+        }
+        let (mut data, clean_data) = (s.data(), c.data());
+        if old {
+            // The pre-2015 format has no organization ids: an event row gets the id its
+            // organization has in gha_orgs, none when the event is the first one of the
+            // organization (the organization is stored after that lookup). The organization and
+            // the repository are written before the transaction of the event, so the failed run
+            // left the organization of the failing event (its first event) and the next run
+            // stored the event with the organization id. Nothing else differs.
+            let (cols, rows) = data[0].get_mut("gha_events").unwrap();
+            let clean_rows = &clean_data[0]["gha_events"].1;
+            let org = cols.iter().position(|c| c == "org_id").unwrap();
+            assert_eq!(rows.len(), clean_rows.len());
+            let differ: Vec<usize> = (0..rows.len())
+                .filter(|&i| rows[i] != clean_rows[i])
+                .collect();
+            assert_eq!(differ.len(), 1, "{differ:?}");
+            let i = differ[0];
+            assert_eq!(clean_rows[i][org], "<nil>");
+            assert_eq!(
+                s.count(&format!(
+                    "select count(*) from gha_orgs where id = {}",
+                    rows[i][org]
+                )),
+                1
+            );
+            rows[i][org] = "<nil>".to_string();
+        }
+        assert_eq!(data, clean_data, "{}", s.bin_str);
+    }
+    Some(())
+}
+
+#[test]
+fn event_transaction_failed_event_leaves_nothing() {
+    // Production, 2026-12-08: an insert in the middle of an event failed (a 64 character commit
+    // id); the event and payload rows were written before, outside the transaction, and stayed.
+    // Every later run found the event row, skipped the event and its other rows were never
+    // written. 2015+ format: a comment event without its comment is half written (every event
+    // has its payload row).
+    event_transaction(
+        ["eventtxfail", "eventtxnext", "eventtxclean"],
+        H2015,
+        fixture_lines(H2015),
+        false,
+        400,
+        "select count(*) from gha_events e where e.type like '%CommentEvent' and not exists \
+         (select 1 from gha_comments c where c.event_id = e.id)",
+    );
+}
+
+#[test]
+fn event_transaction_old_format_failed_event_leaves_nothing() {
+    // The pre-2015 format: every event with a payload row has a row in gha_forkees, written
+    // after it. An event without a payload has only its event row, stored in its own
+    // transaction: one of the events before the failing one is made such an event.
+    let mut lines = fixture_lines(H2013);
+    let (pos, _) = first_long_comment(&lines, 300);
+    let at = lines[..pos]
+        .iter()
+        .position(|l| l.contains(r#""payload":{},"#) && l.contains(r#""type":"ForkEvent""#))
+        .expect("no fork event before the failing event");
+    lines[at] = lines[at].replace(r#""payload":{},"#, r#""payload":null,"#);
+    event_transaction(
+        ["eventtxoldfail", "eventtxoldnext", "eventtxoldclean"],
+        H2013,
+        lines,
+        true,
+        300,
+        "select count(*) from gha_payloads p where not exists \
+         (select 1 from gha_forkees f where f.event_id = p.event_id)",
+    );
 }

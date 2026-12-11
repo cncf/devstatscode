@@ -1437,6 +1437,26 @@ func ghaTeam(con *sql.Tx, ctx *Ctx, payloadTeam *Team, payloadRepo *Forkee, even
 	}
 }
 
+// beginEvent - starts the transaction of one event: the event row, the payload row and every other row of the event
+// are stored together or not at all. An error in the middle used to leave the event row (and the payload row) behind,
+// and later runs skip an event whose row exists, so the rest of it was never written.
+// FatalOnError returns for the errors a single statement can be tried again after: here they are fatal too.
+func beginEvent(db *sql.DB, eventID string) *sql.Tx {
+	con, err := db.Begin()
+	if FatalOnError(err) != OK {
+		Fatalf("cannot start the transaction of event %s", eventID)
+	}
+	return con
+}
+
+// commitEvent - commits the transaction of one event. An event whose commit failed is not stored and must not be
+// reported as written: any error is fatal (see beginEvent).
+func commitEvent(con *sql.Tx, eventID string) {
+	if FatalOnError(con.Commit()) != OK {
+		Fatalf("cannot commit the transaction of event %s", eventID)
+	}
+}
+
 // WriteToDBOldFmt - write entire GHA event (in the old pre-2015 format) into Postgres DB
 func WriteToDBOldFmt(db *sql.DB, ctx *Ctx, eventID string, ev *EventOld, shas map[string]string) int {
 	if eventExistsCollision(db, ctx, eventID, ev.Type, ev.Repository.Name, ev.CreatedAt) {
@@ -1462,9 +1482,33 @@ func WriteToDBOldFmt(db *sql.DB, ctx *Ctx, eventID string, ev *EventOld, shas ma
 		rid = repository.ID
 	}
 
-	// We defer transaction create until we're inserting data that can be shared between different events
-	ExecSQLWithErr(
-		db,
+	// The event row keeps the organization id found above (none when the organization is not known yet)
+	eventOID := oid
+
+	// Organization
+	if repository.Organization != nil {
+		if oid == nil {
+			h := HashStrings([]string{*repository.Organization})
+			oid = &h
+		}
+		ghaOrg(db, ctx, &Org{ID: *oid, Login: *repository.Organization})
+	}
+
+	// Add Repository
+	repo := Repo{ID: rid, Name: repository.Name}
+	ghaRepo(db, ctx, &repo, oid, repository.Organization)
+
+	// One transaction for the whole event (beginEvent); the organization and the repository above are rows shared
+	// by all events, they are written before it
+	con := beginEvent(db, eventID)
+	committed := false
+	defer func() {
+		if !committed {
+			_ = con.Rollback()
+		}
+	}()
+	ExecSQLTxWithErr(
+		con,
 		ctx,
 		"insert into gha_events("+
 			// "id, type, actor_id, repo_id, public, created_at, "+
@@ -1480,27 +1524,16 @@ func WriteToDBOldFmt(db *sql.DB, ctx *Ctx, eventID string, ev *EventOld, shas ma
 			ev.CreatedAt,
 			maybeHide(ev.Actor),
 			ev.Repository.Name,
-			oid,
+			eventOID,
 			// ev.Repository.ID,
 		}...,
 	)
 
-	// Organization
-	if repository.Organization != nil {
-		if oid == nil {
-			h := HashStrings([]string{*repository.Organization})
-			oid = &h
-		}
-		ghaOrg(db, ctx, &Org{ID: *oid, Login: *repository.Organization})
-	}
-
-	// Add Repository
-	repo := Repo{ID: rid, Name: repository.Name}
-	ghaRepo(db, ctx, &repo, oid, repository.Organization)
-
 	// Pre 2015 Payload
 	pl := ev.Payload
 	if pl == nil {
+		commitEvent(con, eventID)
+		committed = true
 		return 0
 	}
 
@@ -1510,8 +1543,8 @@ func WriteToDBOldFmt(db *sql.DB, ctx *Ctx, eventID string, ev *EventOld, shas ma
 		cid = IntOrNil(pl.CommentID)
 	}
 
-	ExecSQLWithErr(
-		db,
+	ExecSQLTxWithErr(
+		con,
 		ctx,
 		"insert into gha_payloads("+
 			"event_id, push_id, size, ref, head, befor, action, "+
@@ -1550,10 +1583,6 @@ func WriteToDBOldFmt(db *sql.DB, ctx *Ctx, eventID string, ev *EventOld, shas ma
 			ev.CreatedAt,
 		}...,
 	)
-
-	// Start transaction for data possibly shared between events
-	con, err := db.Begin()
-	FatalOnError(err)
 
 	// gha_actors
 	ghaActor(con, ctx, &actor, maybeHide)
@@ -1721,7 +1750,8 @@ func WriteToDBOldFmt(db *sql.DB, ctx *Ctx, eventID string, ev *EventOld, shas ma
 	}
 
 	// Final commit
-	FatalOnError(con.Commit())
+	commitEvent(con, eventID)
+	committed = true
 	return 1
 }
 
@@ -1737,7 +1767,25 @@ func WriteToDB(db *sql.DB, ctx *Ctx, ev *Event, shas map[string]string) int {
 	// To handle GDPR
 	maybeHide := MaybeHideFunc(shas)
 
-	// We defer transaction create until we're inserting data that can be shared between different events
+	// Repository and organization: rows shared by all events, written before the transaction of the event
+	repo := ev.Repo
+	org := ev.Org
+	ghaRepo(db, ctx, &repo, OrgIDOrNil(org), OrgLoginOrNil(org))
+
+	// Organization
+	if org != nil {
+		ghaOrg(db, ctx, org)
+	}
+
+	// One transaction for the whole event (beginEvent)
+	con := beginEvent(db, eventID)
+	committed := false
+	defer func() {
+		if !committed {
+			_ = con.Rollback()
+		}
+	}()
+
 	// gha_events
 	// {"id:String"=>48592, "type:String"=>48592, "actor:Hash"=>48592, "repo:Hash"=>48592,
 	// "payload:Hash"=>48592, "public:TrueClass"=>48592, "created_at:String"=>48592,
@@ -1746,8 +1794,8 @@ func WriteToDB(db *sql.DB, ctx *Ctx, ev *Event, shas map[string]string) int {
 	// "created_at"=>20, "org"=>230}
 	// Fields dup_actor_login, dup_repo_name are copied from (gha_actors and gha_repos) to save
 	// joins on complex queries (MySQL has no hash joins and is very slow on big tables joins)
-	ExecSQLWithErr(
-		db,
+	ExecSQLTxWithErr(
+		con,
 		ctx,
 		"insert into gha_events("+
 			// "id, type, actor_id, repo_id, public, created_at, "+
@@ -1768,16 +1816,6 @@ func WriteToDB(db *sql.DB, ctx *Ctx, ev *Event, shas map[string]string) int {
 		}...,
 	)
 
-	// Repository
-	repo := ev.Repo
-	org := ev.Org
-	ghaRepo(db, ctx, &repo, OrgIDOrNil(org), OrgLoginOrNil(org))
-
-	// Organization
-	if org != nil {
-		ghaOrg(db, ctx, org)
-	}
-
 	// gha_payloads
 	// {"push_id:Fixnum"=>24636, "size:Fixnum"=>24636, "distinct_size:Fixnum"=>24636,
 	// "ref:String"=>30522, "head:String"=>24636, "before:String"=>24636, "commits:Array"=>24636,
@@ -1794,8 +1832,8 @@ func WriteToDB(db *sql.DB, ctx *Ctx, ev *Event, shas map[string]string) int {
 	// using exec_stmt (without select), because payload are per event_id.
 	// Columns duplicated from gha_events starts with "dup_"
 	pl := ev.Payload
-	ExecSQLWithErr(
-		db,
+	ExecSQLTxWithErr(
+		con,
 		ctx,
 		"insert into gha_payloads("+
 			"event_id, push_id, size, ref, head, befor, action, "+
@@ -1834,10 +1872,6 @@ func WriteToDB(db *sql.DB, ctx *Ctx, ev *Event, shas map[string]string) int {
 			ev.CreatedAt,
 		}...,
 	)
-
-	// Start transaction for data possibly shared between events
-	con, err := db.Begin()
-	FatalOnError(err)
 
 	// gha_actors
 	ghaActor(con, ctx, &ev.Actor, maybeHide)
@@ -1930,6 +1964,7 @@ func WriteToDB(db *sql.DB, ctx *Ctx, ev *Event, shas map[string]string) int {
 	ghaReview(con, ctx, pl.Review, eventID, &ev.Actor, &ev.Repo, ev.Type, ev.CreatedAt, maybeHide)
 
 	// Final commit
-	FatalOnError(con.Commit())
+	commitEvent(con, eventID)
+	committed = true
 	return 1
 }

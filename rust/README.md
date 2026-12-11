@@ -2588,6 +2588,50 @@ one collation-dependent case is ignored on non-glibc PostgreSQL servers.
   four `sha256_repository_*` in `get_repos` (a real `git init
   --object-format=sha256` repository), one in `reconcile_dbs`, and the
   column widths in `structure`.
+* Half-written events (2026-12-11, Go and Rust alike; found while repairing
+  the failure above: 120 events of `kubevela` and 15 of `allprj` had their
+  `gha_events` and `gha_payloads` rows and nothing else). The event writer
+  (`WriteToDB` / `WriteToDBOldFmt` in `ghawriter.go`, `write_to_db` /
+  `write_to_db_old_fmt` in `ghawriter/writer.rs`) stored the event row and
+  the payload row one by one, without a transaction, and opened a
+  transaction only for the other rows of the event. A fatal error in those
+  rows left the first two; every later run found the event row, skipped the
+  event, and its other rows were never written. Fix in both implementations:
+  one transaction per event, from the event row to the last row. An event is
+  stored in full or not at all, and the run after a failure stores it. The
+  repository and organization rows (shared by all events, `insert ... on
+  conflict do nothing`) are written before the transaction and outside it,
+  so a writer never holds an open transaction while it asks the pool for a
+  second connection. What else changes:
+  * A connection lost during the event or payload insert is fatal, as it
+    always was for every other row of the event (before, these two
+    statements reconnected and tried again). Nothing of the event is
+    stored and the next run stores it.
+  * Go: an error of `Begin` or `Commit` is always fatal (`beginEvent`,
+    `commitEvent`). Before, for the errors `FatalOnError` answers with
+    "retry" or "reconnect", the writer went on with no transaction, or
+    counted an event whose commit failed as written. Rust was always fatal
+    there.
+  * Pre-2015 format: an event without a payload is still stored as its
+    event row alone (in its own transaction), result 0. One value can
+    differ after a failure: the event row gets the id its organization has
+    in `gha_orgs`, and none when the event is the first one of the
+    organization. When such a first event fails, its organization row is
+    already stored, so the next run stores the event with the organization
+    id.
+
+  Tests: Go `TestWriteToDBOneTransaction` (`pg_test.go`: another session
+  sees no row of an event while its writer waits at a later row; a failing
+  comment row, payload row and pre-2015 forkee row leave nothing, no open
+  transaction, and the same event is stored in full once the cause is
+  repaired); Rust `write_to_db_one_transaction` (`tests/pg_db.rs`: the same
+  without the failing writes, a fatal error ends the Rust process); compat
+  `event_transaction_failed_event_leaves_nothing` and
+  `event_transaction_old_format_failed_event_leaves_nothing` in `gha2db`
+  (a run dies in the middle of an hour: the events before are complete,
+  nothing of the failing one is stored; after the repair the next run
+  leaves the database of a run that never failed). All four fail with the
+  writers from before the change.
 
 ### Rust-only bugs found after go-live (Go was correct)
 

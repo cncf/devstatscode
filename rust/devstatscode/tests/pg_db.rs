@@ -1773,6 +1773,199 @@ fn widen_commit_id_columns() {
     expect("concurrent callers", &[]);
 }
 
+/// Port of Go `TestWriteToDBOneTransaction`: an event is written in one transaction (`write_to_db`,
+/// `write_to_db_old_fmt`), the event row, the payload row and every other row of the event are stored together or
+/// not at all. A fatal error ends the process here (the Go library panics), so the failing writes of the Go test
+/// are covered through the binaries, in the gha2db parity suite (cases `event_transaction_*`).
+#[test]
+fn write_to_db_one_transaction() {
+    use devstatscode::gha::{Event, EventOld};
+    use devstatscode::ghawriter::{write_to_db, write_to_db_old_fmt};
+    use std::time::Duration;
+
+    let Some(db) = TestDb::fresh("event_tx") else {
+        return;
+    };
+    let mut ctx = db.ctx.clone();
+    (ctx.table, ctx.index, ctx.tools) = (true, false, false);
+    devstatscode::structure::structure(&ctx);
+    // c - the other sessions (the lock and the checks), w - the writer
+    let c = db.conn();
+    let w = db.conn();
+    let hide = devstatscode::string::maybe_hide_func(BTreeMap::new());
+    let count = |sql: &str| -> i64 { tpg::snapshot(&c, sql, &[]).column(0)[0].parse().unwrap() };
+    // rows - what other sessions see of an event: its rows in gha_events, gha_payloads, gha_comments, gha_forkees
+    let rows = |event_id: &str| -> String {
+        format!(
+            "{},{},{},{}",
+            count(&format!(
+                "select count(*) from gha_events where id = {event_id}"
+            )),
+            count(&format!(
+                "select count(*) from gha_payloads where event_id = {event_id}"
+            )),
+            count(&format!(
+                "select count(*) from gha_comments where event_id = {event_id}"
+            )),
+            count(&format!(
+                "select count(*) from gha_forkees where event_id = {event_id}"
+            )),
+        )
+    };
+    // A finished write must not leave its transaction (and its row locks) behind
+    let no_open_transaction = |what: &str| {
+        let n = count(
+            "select count(*) from pg_stat_activity where datname = current_database() \
+             and state like 'idle in transaction%'",
+        );
+        assert_eq!(n, 0, "{what}: session(s) left in a transaction");
+    };
+    // blocked - runs write while another session holds a lock on table (share mode: inserts wait, selects do
+    // not): the writer waits at its insert into that table, with the rows it wrote before still uncommitted
+    let blocked = |what: &str, table: &str, event_id: &str, write: &(dyn Fn() -> i64 + Sync)| {
+        let mut lock = c.begin().unwrap();
+        exec_sql_tx_with_err(
+            &mut lock,
+            &ctx,
+            &format!("lock table {table} in share mode"),
+            &[],
+        );
+        let written = std::thread::scope(|s| {
+            let writer = s.spawn(write);
+            let mut waiting = false;
+            for _ in 0..400 {
+                std::thread::sleep(Duration::from_millis(25));
+                waiting = count(&format!(
+                    "select count(*) from pg_stat_activity where datname = current_database() \
+                     and wait_event_type = 'Lock' and query like 'insert into {table}(%'"
+                )) > 0;
+                if waiting {
+                    break;
+                }
+            }
+            let seen = rows(event_id);
+            lock.rollback().unwrap();
+            assert!(
+                waiting,
+                "{what}: the writer never waited for the lock on {table}"
+            );
+            assert_eq!(seen, "0,0,0,0", "{what}, while the writer waits");
+            writer.join().unwrap()
+        });
+        assert_eq!(written, 1, "{what}: expected the event to be written");
+    };
+    let sha1 = "a".repeat(40);
+    let sha256 = "b".repeat(64);
+    let created = "2020-05-01T10:00:00Z";
+    // 2015+ format events
+    let comment_event = |id: &str, commit_id: &str| -> (Event, String) {
+        let js = format!(
+            r#"{{"id":"{id}","type":"CommitCommentEvent","public":true,"created_at":"{created}","actor":{{"id":11,"login":"alice"}},"repo":{{"id":100,"name":"org/repo"}},"org":{{"id":10,"login":"org"}},"payload":{{"comment":{{"id":{id},"body":"LGTM","created_at":"{created}","updated_at":"{created}","user":{{"id":11,"login":"alice"}},"commit_id":"{commit_id}"}}}}}}"#
+        );
+        let ev: Event = serde_json::from_str(&js).unwrap();
+        let eid = devstatscode::eventid::native_event_id_string(&ev.id, &ev.type_, *ev.created_at);
+        (ev, eid)
+    };
+    let push_event = |id: &str, head: &str| -> (Event, String) {
+        let js = format!(
+            r#"{{"id":"{id}","type":"PushEvent","public":true,"created_at":"{created}","actor":{{"id":12,"login":"bob"}},"repo":{{"id":101,"name":"org/other"}},"org":{{"id":10,"login":"org"}},"payload":{{"push_id":1,"size":0,"ref":"refs/heads/main","head":"{head}","before":"{sha1}","commits":[]}}}}"#
+        );
+        let ev: Event = serde_json::from_str(&js).unwrap();
+        let eid = devstatscode::eventid::native_event_id_string(&ev.id, &ev.type_, *ev.created_at);
+        (ev, eid)
+    };
+    // pre-2015 format events
+    let old_event = |name: &str, org: &str, payload: &str| -> EventOld {
+        let js = format!(
+            r#"{{"type":"WatchEvent","public":true,"created_at":"2014-05-01T10:00:00Z","actor":"carol","repository":{{"id":200,"created_at":"2014-01-01T00:00:00Z","fork":false,"forks":1,"has_downloads":true,"has_issues":true,"has_wiki":true,"master_branch":"master","name":"{name}","open_issues":0,"organization":"{org}","owner":"{org}","size":1,"stargazers":1,"watchers":1}},"payload":{payload}}}"#
+        );
+        serde_json::from_str(&js).unwrap()
+    };
+
+    // 2015+ format: while the writer waits at a later row of the event, no other session sees the event or its
+    // payload
+    let (ev, eid) = comment_event("3001", &sha1);
+    blocked("new format", "gha_comments", &eid, &|| {
+        write_to_db(&w, &ctx, &ev, &hide)
+    });
+    assert_eq!(rows(&eid), "1,1,1,0", "new format, written");
+    assert_eq!(
+        write_to_db(&w, &ctx, &ev, &hide),
+        0,
+        "new format: an event that exists is skipped"
+    );
+    assert_eq!(rows(&eid), "1,1,1,0", "new format, written twice");
+    no_open_transaction("new format");
+    // The repository and the organization (rows shared by all events) are written
+    assert_eq!(
+        count(
+            "select (select count(*) from gha_repos where name = 'org/repo') + \
+             (select count(*) from gha_orgs where login = 'org')"
+        ),
+        2
+    );
+
+    // 64 character commit ids (production, 2026-12): the comment and the payload rows
+    let (ev, eid) = comment_event("3002", &sha256);
+    assert_eq!(write_to_db(&w, &ctx, &ev, &hide), 1);
+    assert_eq!(rows(&eid), "1,1,1,0", "64 character comment commit id");
+    assert_eq!(
+        count(&format!(
+            "select count(*) from gha_comments where event_id = {eid} and commit_id = '{sha256}'"
+        )),
+        1
+    );
+    let (ev, eid) = push_event("3003", &sha256);
+    blocked("new format, payload", "gha_payloads", &eid, &|| {
+        write_to_db(&w, &ctx, &ev, &hide)
+    });
+    assert_eq!(rows(&eid), "1,1,0,0", "64 character payload head");
+
+    // pre-2015 format: the same
+    let old = old_event("oldorg/oldrepo", "oldorg", r#"{"action":"started"}"#);
+    blocked("old format", "gha_forkees", "4001", &|| {
+        write_to_db_old_fmt(&w, &ctx, "4001", &old, &hide)
+    });
+    assert_eq!(rows("4001"), "1,1,0,1", "old format, written");
+    assert_eq!(
+        write_to_db_old_fmt(&w, &ctx, "4001", &old, &hide),
+        0,
+        "old format: an event that exists is skipped"
+    );
+    assert_eq!(write_to_db_old_fmt(&w, &ctx, "4002", &old, &hide), 1);
+    assert_eq!(rows("4002"), "1,1,0,1", "old format, second event");
+
+    // pre-2015 format without a payload: the event row alone is stored and 0 is returned, as before. The
+    // organization is new: it gets a hash id, the repository row has it, the event row has no organization id
+    // (as before)
+    let old = old_event("neworg/newrepo", "neworg", "null");
+    assert_eq!(write_to_db_old_fmt(&w, &ctx, "4003", &old, &hide), 0);
+    assert_eq!(rows("4003"), "1,0,0,0", "old format without payload");
+    no_open_transaction("old format without payload");
+    let org_id = devstatscode::hash::hash_strings(&["neworg"]);
+    assert_eq!(
+        count(&format!(
+            "select (select count(*) from gha_events where id = 4003 and org_id is null) + \
+             (select count(*) from gha_orgs where login = 'neworg' and id = {org_id}) + \
+             (select count(*) from gha_repos where name = 'neworg/newrepo' and org_id = {org_id})"
+        )),
+        3,
+        "old format without payload: the event without organization id, the hash id in gha_orgs and gha_repos"
+    );
+    // The next event of that organization finds it
+    let old = old_event("neworg/newrepo", "neworg", r#"{"action":"started"}"#);
+    assert_eq!(write_to_db_old_fmt(&w, &ctx, "4004", &old, &hide), 1);
+    assert_eq!(
+        count(&format!(
+            "select count(*) from gha_events where id = 4004 and org_id = {org_id}"
+        )),
+        1,
+        "old format, known organization: the organization id in the event row"
+    );
+    w.close();
+    c.close();
+}
+
 /// Go `TestRepoNameAt`: the name a repository had at a given time comes from
 /// the native GH Archive events: the name of the first native event of the
 /// repository id at or after that time, else the current name. The cases

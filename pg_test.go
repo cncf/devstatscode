@@ -2,7 +2,9 @@ package devstatscode
 
 import (
 	"database/sql"
+	"encoding/json"
 	"fmt"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -1113,4 +1115,227 @@ func TestRepoNameAt(t *testing.T) {
 	event(0, 2, "new/two", int64(21), "2020-07-01 00:00:00")
 	check("cached, after the last old event", 2, "new/two", int64(21), "2020-06-15 00:00:00", "new/two", int64(21), false)
 	check("cached, before", 2, "new/two", int64(21), "2020-03-01 00:00:00", "old/two", int64(20), true)
+}
+
+// Tests that an event is written in one transaction (lib.WriteToDB, lib.WriteToDBOldFmt): the event row, the payload
+// row and every other row of the event are stored together or not at all
+func TestWriteToDBOneTransaction(t *testing.T) {
+	var ctx lib.Ctx
+	ctx.Init()
+	ctx.TestMode = true
+
+	// Do not allow to run tests in "gha" database
+	if ctx.PgDB != "dbtest" {
+		t.Errorf("tests can only be run on \"dbtest\" database")
+		return
+	}
+	lib.DropDatabaseIfExists(&ctx)
+	if !lib.CreateDatabaseIfNeeded(&ctx) {
+		t.Errorf("failed to create database \"%s\"", ctx.PgDB)
+	}
+	defer func() {
+		lib.DropDatabaseIfExists(&ctx)
+	}()
+	ctx.Table, ctx.Index, ctx.Tools = true, false, false
+	lib.Structure(&ctx)
+	c := lib.PgConn(&ctx)
+	defer func() { lib.FatalOnError(c.Close()) }()
+	// A fatal error panics at once here (it waits 60 seconds otherwise)
+	delay, hadDelay := os.LookupEnv("NO_FATAL_DELAY")
+	lib.FatalOnError(os.Setenv("NO_FATAL_DELAY", "1"))
+	defer func() {
+		if hadDelay {
+			lib.FatalOnError(os.Setenv("NO_FATAL_DELAY", delay))
+		} else {
+			lib.FatalOnError(os.Unsetenv("NO_FATAL_DELAY"))
+		}
+	}()
+
+	exec := func(sqls ...string) {
+		for _, s := range sqls {
+			lib.ExecSQLWithErr(c, &ctx, s)
+		}
+	}
+	count := func(query string, args ...interface{}) int {
+		n := 0
+		lib.FatalOnError(lib.QueryRowSQL(c, &ctx, query, args...).Scan(&n))
+		return n
+	}
+	// rows - what other sessions see of an event: its rows in gha_events, gha_payloads, gha_comments, gha_forkees
+	rows := func(eventID string) string {
+		return fmt.Sprintf(
+			"%d,%d,%d,%d",
+			count("select count(*) from gha_events where id = $1", eventID),
+			count("select count(*) from gha_payloads where event_id = $1", eventID),
+			count("select count(*) from gha_comments where event_id = $1", eventID),
+			count("select count(*) from gha_forkees where event_id = $1", eventID),
+		)
+	}
+	expectRows := func(what, eventID, expected string) {
+		if got := rows(eventID); got != expected {
+			t.Errorf("%s: event %s has events,payloads,comments,forkees = %s, expected %s", what, eventID, got, expected)
+		}
+	}
+	// fatal - f must end with a fatal error (a panic in the library)
+	fatal := func(what string, f func()) {
+		defer func() {
+			if r := recover(); r == nil {
+				t.Errorf("%s: expected a fatal error", what)
+			}
+		}()
+		f()
+	}
+	// noOpenTransaction - a failed write must not leave its transaction (and its row locks) behind
+	noOpenTransaction := func(what string) {
+		n := count("select count(*) from pg_stat_activity where datname = current_database() and state like 'idle in transaction%'")
+		if n != 0 {
+			t.Errorf("%s: %d session(s) left in a transaction", what, n)
+		}
+	}
+	// blocked - runs write while another session holds a lock on table (share mode: inserts wait, selects do not):
+	// the writer waits at its insert into that table, with the rows it wrote before still uncommitted
+	blocked := func(what, table, eventID string, write func() int) {
+		tx, err := c.Begin()
+		lib.FatalOnError(err)
+		lib.ExecSQLTxWithErr(tx, &ctx, "lock table "+table+" in share mode")
+		result := make(chan int, 1)
+		go func() { result <- write() }()
+		waiting := false
+		for i := 0; i < 400 && !waiting; i++ {
+			time.Sleep(25 * time.Millisecond)
+			waiting = count(
+				"select count(*) from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock' "+
+					"and query like 'insert into "+table+"(%'",
+			) > 0
+		}
+		if !waiting {
+			t.Errorf("%s: the writer never waited for the lock on %s", what, table)
+		}
+		expectRows(what+", while the writer waits", eventID, "0,0,0,0")
+		lib.FatalOnError(tx.Rollback())
+		select {
+		case n := <-result:
+			if n != 1 {
+				t.Errorf("%s: expected the event to be written (1), got %d", what, n)
+			}
+		case <-time.After(60 * time.Second):
+			t.Errorf("%s: the writer did not finish after the lock was released", what)
+		}
+	}
+	shas := map[string]string{}
+	sha1 := strings.Repeat("a", 40)
+	sha256 := strings.Repeat("b", 64)
+	created := "2020-05-01T10:00:00Z"
+	// 2015+ format events
+	commentEvent := func(id, commitID string) (*lib.Event, string) {
+		var ev lib.Event
+		js := `{"id":"` + id + `","type":"CommitCommentEvent","public":true,"created_at":"` + created + `",` +
+			`"actor":{"id":11,"login":"alice"},"repo":{"id":100,"name":"org/repo"},"org":{"id":10,"login":"org"},` +
+			`"payload":{"comment":{"id":` + id + `,"body":"LGTM","created_at":"` + created + `","updated_at":"` + created + `",` +
+			`"user":{"id":11,"login":"alice"},"commit_id":"` + commitID + `"}}}`
+		lib.FatalOnError(json.Unmarshal([]byte(js), &ev))
+		return &ev, lib.NativeEventIDString(ev.ID, ev.Type, ev.CreatedAt)
+	}
+	pushEvent := func(id, head string) (*lib.Event, string) {
+		var ev lib.Event
+		js := `{"id":"` + id + `","type":"PushEvent","public":true,"created_at":"` + created + `",` +
+			`"actor":{"id":12,"login":"bob"},"repo":{"id":101,"name":"org/other"},"org":{"id":10,"login":"org"},` +
+			`"payload":{"push_id":1,"size":0,"ref":"refs/heads/main","head":"` + head + `","before":"` + sha1 + `","commits":[]}}`
+		lib.FatalOnError(json.Unmarshal([]byte(js), &ev))
+		return &ev, lib.NativeEventIDString(ev.ID, ev.Type, ev.CreatedAt)
+	}
+	// pre-2015 format events
+	oldEvent := func(name, org, payload string) *lib.EventOld {
+		var ev lib.EventOld
+		js := `{"type":"WatchEvent","public":true,"created_at":"2014-05-01T10:00:00Z","actor":"carol",` +
+			`"repository":{"id":200,"created_at":"2014-01-01T00:00:00Z","fork":false,"forks":1,"has_downloads":true,"has_issues":true,` +
+			`"has_wiki":true,"master_branch":"master","name":"` + name + `","open_issues":0,"organization":"` + org + `","owner":"` + org + `",` +
+			`"size":1,"stargazers":1,"watchers":1},"payload":` + payload + `}`
+		lib.FatalOnError(json.Unmarshal([]byte(js), &ev))
+		return &ev
+	}
+
+	// 2015+ format: while the writer waits at a later row of the event, no other session sees the event or its payload
+	ev, eid := commentEvent("3001", sha1)
+	blocked("new format", "gha_comments", eid, func() int { return lib.WriteToDB(c, &ctx, ev, shas) })
+	expectRows("new format, written", eid, "1,1,1,0")
+	if n := lib.WriteToDB(c, &ctx, ev, shas); n != 0 {
+		t.Errorf("new format: an event that exists must be skipped (0), got %d", n)
+	}
+	expectRows("new format, written twice", eid, "1,1,1,0")
+
+	// A row in the middle of the event fails (production, 2026-12: a 64 character commit id and a varchar(40) column):
+	// nothing of the event stays, the repository and the organization (shared by all events) are there
+	exec("alter table gha_comments alter column commit_id type varchar(40)")
+	ev, eid = commentEvent("3002", sha256)
+	fatal("failing comment", func() { lib.WriteToDB(c, &ctx, ev, shas) })
+	expectRows("failing comment", eid, "0,0,0,0")
+	noOpenTransaction("failing comment")
+	if n := count("select (select count(*) from gha_repos where name = 'org/repo') + (select count(*) from gha_orgs where login = 'org')"); n != 2 {
+		t.Errorf("failing comment: expected the repository and the organization rows, got %d", n)
+	}
+	// The cause is repaired: the same event is written in full by the next attempt, in the same process
+	exec("alter table gha_comments alter column commit_id type varchar(64)")
+	if n := lib.WriteToDB(c, &ctx, ev, shas); n != 1 {
+		t.Errorf("repaired comment: expected the event to be written (1), got %d", n)
+	}
+	expectRows("repaired comment", eid, "1,1,1,0")
+	if n := count("select count(*) from gha_comments where event_id = $1 and commit_id = $2", eid, sha256); n != 1 {
+		t.Errorf("repaired comment: expected the 64 character commit id, got %d row(s)", n)
+	}
+
+	// The payload row itself fails: no event row either
+	exec("alter table gha_payloads alter column head type varchar(40)")
+	ev, eid = pushEvent("3003", sha256)
+	fatal("failing payload", func() { lib.WriteToDB(c, &ctx, ev, shas) })
+	expectRows("failing payload", eid, "0,0,0,0")
+	noOpenTransaction("failing payload")
+	exec("alter table gha_payloads alter column head type varchar(64)")
+	if n := lib.WriteToDB(c, &ctx, ev, shas); n != 1 {
+		t.Errorf("repaired payload: expected the event to be written (1), got %d", n)
+	}
+	expectRows("repaired payload", eid, "1,1,0,0")
+
+	// pre-2015 format: the same
+	old := oldEvent("oldorg/oldrepo", "oldorg", `{"action":"started"}`)
+	blocked("old format", "gha_forkees", "4001", func() int { return lib.WriteToDBOldFmt(c, &ctx, "4001", old, shas) })
+	expectRows("old format, written", "4001", "1,1,0,1")
+	if n := lib.WriteToDBOldFmt(c, &ctx, "4001", old, shas); n != 0 {
+		t.Errorf("old format: an event that exists must be skipped (0), got %d", n)
+	}
+	exec("alter table gha_forkees add constraint not_4002 check (event_id != 4002)")
+	fatal("old format, failing forkee", func() { lib.WriteToDBOldFmt(c, &ctx, "4002", old, shas) })
+	expectRows("old format, failing forkee", "4002", "0,0,0,0")
+	noOpenTransaction("old format, failing forkee")
+	exec("alter table gha_forkees drop constraint not_4002")
+	if n := lib.WriteToDBOldFmt(c, &ctx, "4002", old, shas); n != 1 {
+		t.Errorf("old format, repaired forkee: expected the event to be written (1), got %d", n)
+	}
+	expectRows("old format, repaired forkee", "4002", "1,1,0,1")
+
+	// pre-2015 format without a payload: the event row alone is stored and 0 is returned, as before. The organization
+	// is new: it gets a hash id, the repository row has it, the event row has no organization id (as before)
+	old = oldEvent("neworg/newrepo", "neworg", "null")
+	if n := lib.WriteToDBOldFmt(c, &ctx, "4003", old, shas); n != 0 {
+		t.Errorf("old format without payload: expected 0, got %d", n)
+	}
+	expectRows("old format without payload", "4003", "1,0,0,0")
+	noOpenTransaction("old format without payload")
+	orgID := lib.HashStrings([]string{"neworg"})
+	if n := count(
+		"select (select count(*) from gha_events where id = 4003 and org_id is null) + "+
+			"(select count(*) from gha_orgs where login = 'neworg' and id = $1) + "+
+			"(select count(*) from gha_repos where name = 'neworg/newrepo' and org_id = $1)",
+		orgID,
+	); n != 3 {
+		t.Errorf("old format without payload: expected the event without organization id and the hash id in gha_orgs and gha_repos, got %d of 3", n)
+	}
+	// The next event of that organization finds it
+	old = oldEvent("neworg/newrepo", "neworg", `{"action":"started"}`)
+	if n := lib.WriteToDBOldFmt(c, &ctx, "4004", old, shas); n != 1 {
+		t.Errorf("old format, known organization: expected 1, got %d", n)
+	}
+	if n := count("select count(*) from gha_events where id = 4004 and org_id = $1", orgID); n != 1 {
+		t.Errorf("old format, known organization: expected the organization id in the event row, got %d", n)
+	}
 }

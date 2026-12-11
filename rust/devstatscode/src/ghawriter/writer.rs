@@ -10,9 +10,8 @@ use crate::gha::{
 };
 use crate::hash::hash_strings;
 use crate::pg::api::{
-    bool_or_nil, clean_utf8, exec_sql_tx_with_err, exec_sql_with_err, first_int_or_nil,
-    insert_ignore, int_or_nil, n_value, n_values, query_sql_with_err, string_or_nil,
-    trunc_string_or_nil, trunc_to_bytes,
+    bool_or_nil, clean_utf8, exec_sql_tx_with_err, first_int_or_nil, insert_ignore, int_or_nil,
+    n_value, n_values, query_sql_with_err, string_or_nil, trunc_string_or_nil, trunc_to_bytes,
 };
 use crate::pg::{PgConn, PgTx, SqlArg};
 use crate::{fatal_on_err, fatalf, Ctx};
@@ -818,27 +817,8 @@ pub fn write_to_db_old_fmt(
         rid = repository.id;
     }
 
-    // We defer transaction create until we're inserting data that can be shared between different events
-    exec_sql_with_err(
-        db,
-        ctx,
-        &format!(
-            "insert into gha_events(\
-             id, type, actor_id, repo_id, created_at, \
-             dup_actor_login, dup_repo_name, org_id) {}",
-            n_values(8)
-        ),
-        &[
-            SqlArg::from(event_id),
-            SqlArg::from(&ev.type_),
-            SqlArg::Int(aid),
-            SqlArg::Int(rid),
-            SqlArg::from(ev.created_at),
-            SqlArg::Str(maybe_hide(&ev.actor)),
-            SqlArg::from(&ev.repository.name),
-            SqlArg::from(oid),
-        ],
-    );
+    // The event row keeps the organization id found above (none when the organization is not known yet)
+    let event_oid = oid;
 
     // Organization
     if let Some(org_login) = &repository.organization {
@@ -868,8 +848,35 @@ pub fn write_to_db_old_fmt(
         SqlArg::from(repository.organization.as_deref()),
     );
 
+    // One transaction for the whole event: the event row, the payload row and every other row of the event are
+    // stored together or not at all. An error in the middle used to leave the event row (and the payload row)
+    // behind, and later runs skip an event whose row exists, so the rest of it was never written.
+    // The organization and the repository above are rows shared by all events, they are written before it
+    let mut tx = fatal_on_err(db.begin());
+    exec_sql_tx_with_err(
+        &mut tx,
+        ctx,
+        &format!(
+            "insert into gha_events(\
+             id, type, actor_id, repo_id, created_at, \
+             dup_actor_login, dup_repo_name, org_id) {}",
+            n_values(8)
+        ),
+        &[
+            SqlArg::from(event_id),
+            SqlArg::from(&ev.type_),
+            SqlArg::Int(aid),
+            SqlArg::Int(rid),
+            SqlArg::from(ev.created_at),
+            SqlArg::Str(maybe_hide(&ev.actor)),
+            SqlArg::from(&ev.repository.name),
+            SqlArg::from(event_oid),
+        ],
+    );
+
     // Pre 2015 Payload
     let Some(pl) = &ev.payload else {
+        fatal_on_err(tx.commit());
         return 0;
     };
 
@@ -879,8 +886,8 @@ pub fn write_to_db_old_fmt(
         cid = int_or_nil(pl.comment_id);
     }
 
-    exec_sql_with_err(
-        db,
+    exec_sql_tx_with_err(
+        &mut tx,
         ctx,
         &format!(
             "insert into gha_payloads(\
@@ -914,9 +921,6 @@ pub fn write_to_db_old_fmt(
             SqlArg::from(ev.created_at),
         ],
     );
-
-    // Start transaction for data possibly shared between events
-    let mut tx = fatal_on_err(db.begin());
 
     // gha_actors
     gha_actor(&mut tx, ctx, &actor, maybe_hide);
@@ -1154,9 +1158,22 @@ pub fn write_to_db(db: &PgConn, ctx: &Ctx, ev: &Event, maybe_hide: MaybeHide<'_>
         return 0;
     }
 
+    // Repository and organization: rows shared by all events, written before the transaction of the event
+    let repo = &ev.repo;
+    let org = ev.org.as_ref();
+    gha_repo(db, ctx, repo, org_id_or_nil(org), org_login_or_nil(org));
+
+    // Organization
+    if org.is_some() {
+        gha_org(db, ctx, org);
+    }
+
+    // One transaction for the whole event (see `write_to_db_old_fmt`)
+    let mut tx = fatal_on_err(db.begin());
+
     // gha_events
-    exec_sql_with_err(
-        db,
+    exec_sql_tx_with_err(
+        &mut tx,
         ctx,
         &format!(
             "insert into gha_events(\
@@ -1176,20 +1193,10 @@ pub fn write_to_db(db: &PgConn, ctx: &Ctx, ev: &Event, maybe_hide: MaybeHide<'_>
         ],
     );
 
-    // Repository
-    let repo = &ev.repo;
-    let org = ev.org.as_ref();
-    gha_repo(db, ctx, repo, org_id_or_nil(org), org_login_or_nil(org));
-
-    // Organization
-    if org.is_some() {
-        gha_org(db, ctx, org);
-    }
-
     // gha_payloads
     let pl = &ev.payload;
-    exec_sql_with_err(
-        db,
+    exec_sql_tx_with_err(
+        &mut tx,
         ctx,
         &format!(
             "insert into gha_payloads(\
@@ -1223,9 +1230,6 @@ pub fn write_to_db(db: &PgConn, ctx: &Ctx, ev: &Event, maybe_hide: MaybeHide<'_>
             SqlArg::from(ev.created_at),
         ],
     );
-
-    // Start transaction for data possibly shared between events
-    let mut tx = fatal_on_err(db.begin());
 
     // gha_actors
     gha_actor(&mut tx, ctx, &ev.actor, maybe_hide);
