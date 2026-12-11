@@ -2957,3 +2957,111 @@ fn every_native_already_restored_leaves_nothing_to_copy() {
     ));
     assert!(!rs.event_ids().contains(&3001));
 }
+
+// ---------------------------------------------------------------------------
+// SHA-256 git repositories: 64 character commit ids
+// ---------------------------------------------------------------------------
+
+/// Makes every commit id of a seeded database 64 characters long (the 40
+/// character id continued with itself) and gives the pull request event E7 a
+/// wiki page row and a branch row, so every copied table with a commit id
+/// column holds one.
+const SHA256_IDS: &str = "update gha_commits set sha = rpad(sha, 64, sha);
+update gha_commits_roles set sha = rpad(sha, 64, sha);
+update gha_payloads set head = rpad(head, 64, head), befor = rpad(befor, 64, befor) where head is not null;
+update gha_pull_requests set base_sha = rpad(base_sha, 64, base_sha), head_sha = rpad(head_sha, 64, head_sha), merge_commit_sha = repeat('1', 64);
+update gha_reviews set commit_id = rpad(commit_id, 64, commit_id);
+update gha_comments set commit_id = repeat('2', 64), original_commit_id = repeat('3', 64);
+insert into gha_pages(sha, event_id, action, title, dup_actor_id, dup_actor_login, dup_repo_id, dup_repo_name, dup_type, dup_created_at) select repeat('4', 64), id, 'edited', 'Home', actor_id, dup_actor_login, repo_id, dup_repo_name, type, created_at from gha_events where id = 1007;
+insert into gha_branches(sha, event_id, user_id, repo_id, dup_created_at) select repeat('5', 64), id, actor_id, repo_id, created_at from gha_events where id = 1007";
+
+#[test]
+fn sha256_commit_ids_are_copied_in_full() {
+    // The main world with 64 character ids in both databases: the same events are copied as
+    // with 40 character ids (`explicit_copies_the_missing_events_and_is_idempotent`), the orphan
+    // push whose commit the target already has is recognized by the full id, and every id
+    // arrives in full.
+    let Some(rs) = both(
+        &Case::main("sha256")
+            .db("tgt", main_target().sql(SHA256_IDS))
+            .db("src", main_source().sql(SHA256_IDS))
+            .runs(2),
+    ) else {
+        return;
+    };
+    assert_eq!(rs.code(), Some(0));
+    assert!(rs.has_line(&format!(
+        "{P}: events: source-only 6 (native 4, orphan 2, artificial 0), target-only 0"
+    )));
+    assert!(rs.has_line(&format!(
+        "{P}: skipped 1 orphan event(s) whose commits are already present"
+    )));
+    for table in [
+        "gha_payloads: rows 5, inserted 5",
+        "gha_commits: rows 2, inserted 2",
+        "gha_commits_roles: rows 4, inserted 4",
+        "gha_pages: rows 1, inserted 1",
+        "gha_comments: rows 1, inserted 1",
+        "gha_pull_requests: rows 1, inserted 1",
+        "gha_branches: rows 1, inserted 1",
+        "gha_reviews: rows 1, inserted 1",
+    ] {
+        assert!(
+            rs.has_line(&format!("{P}: table {table}")),
+            "{table}: {:#?}",
+            rs.lines()
+        );
+    }
+    assert!(rs.has_line(&format!(
+        "{P}: copied 5 event(s), inserted 25 row(s), postprocess 5 event id(s)"
+    )));
+    // Second run: nothing left but the skipped orphan.
+    assert_eq!(rs.outs[1].code, Some(0));
+    assert!(rs.lines_of(1).contains(
+        &"reconcile_dbs: <dbs>_tgt: 1 source(s), copied 0 event(s), inserted 0 row(s), filtered out 0 event(s), skipped 1 orphan event(s), taken over 0 commit(s)".to_string()
+    ));
+    assert_eq!(
+        rs.event_ids(),
+        [O2.id, T1.id, E1.id, E2.id, E3.id, E6.id, E7.id]
+    );
+    let wide = |sha: &str| format!("{sha}{}", &sha[..24]);
+    assert_eq!(
+        rs.commits(),
+        [
+            (wide(SHA_A), E2.id, true),
+            (wide(SHA_B), T1.id, true),
+            (wide(SHA_C), O2.id, true),
+        ]
+    );
+    assert_eq!(
+        rs.query(
+            "select base_sha || ' ' || head_sha || ' ' || merge_commit_sha from gha_pull_requests"
+        ),
+        [format!(
+            "{} {} {}",
+            wide(SHA_A),
+            wide(SHA_C),
+            "1".repeat(64)
+        )]
+    );
+    let con = rs.dbs["tgt"].conn();
+    let stored = cpg::stored_commit_ids(&con);
+    con.close();
+    assert_eq!(
+        stored,
+        [
+            "gha_branches.sha: 1 64 64",
+            "gha_comments.commit_id: 1 64 64",
+            "gha_comments.original_commit_id: 1 64 64",
+            "gha_commits.sha: 3 64 64",
+            "gha_commits_roles.sha: 6 64 64",
+            "gha_pages.sha: 1 64 64",
+            "gha_payloads.befor: 3 64 64",
+            "gha_payloads.head: 3 64 64",
+            "gha_pull_requests.base_sha: 1 64 64",
+            "gha_pull_requests.head_sha: 1 64 64",
+            "gha_pull_requests.merge_commit_sha: 1 64 64",
+            "gha_reviews.commit_id: 1 64 64",
+        ]
+    );
+}

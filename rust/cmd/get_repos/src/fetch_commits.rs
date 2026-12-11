@@ -16,7 +16,7 @@ use chrono::{DateTime, FixedOffset, TimeZone, Utc};
 use devstatscode::consts::{HIDE_CFG_FILE, LOCAL_GIT_SCRIPTS};
 use devstatscode::error::go_io_error_string;
 use devstatscode::gha::repo_excluded_by;
-use devstatscode::pg::api::trunc_to_bytes;
+use devstatscode::pg::api::{trunc_to_bytes, COMMIT_ID_LENGTH};
 use devstatscode::pg::value::{go_quote, go_time_string};
 use devstatscode::pg::{pg_conn_db_shared, PgConn, PgError, PgTx, SqlArg};
 use devstatscode::string::{get_hidden, MaybeHide};
@@ -39,7 +39,7 @@ const INSERT_AUTHOR_ROLE: bool = false;
 /// LegacyUnsafeBackfill controls how aggressively we backfill commits for PushEvents.
 ///
 /// When false (default): ONLY backfill events that are "100% deterministic" from payload:
-///   - head and before must both be present and be valid non-zero 40-hex SHAs.
+///   - head and before must both be present and be valid non-zero SHAs (40 or 64 hex chars).
 ///   - no guessing for before==0/empty/null
 ///   - no fallback to inserting head-only on git range errors
 ///
@@ -143,7 +143,7 @@ impl fmt::Display for GoTime {
     }
 }
 
-/// Go `isZeroSHA`: true for empty strings and all-zero 40-hex-like SHAs.
+/// Go `isZeroSHA`: true for empty strings and all-zero SHAs (of any length).
 fn is_zero_sha(sha: &str) -> bool {
     let sha = sha.trim();
     sha.is_empty() || sha.chars().all(|c| c == '0')
@@ -153,15 +153,17 @@ fn normalize_sha(sha: &str) -> String {
     sha.trim().to_lowercase()
 }
 
-/// Go `isValidHexSHA40`: exactly 40 hex chars (case-insensitive).
-fn is_valid_hex_sha40(sha: &str) -> bool {
-    sha.len() == 40 && sha.chars().all(|c| c.is_ascii_hexdigit())
+/// Go `isValidHexSHA`: a full commit id — exactly 40 hex chars (SHA-1
+/// repository) or exactly 64 (SHA-256 repository), case-insensitive.
+fn is_valid_hex_sha(sha: &str) -> bool {
+    (sha.len() == 40 || sha.len() == COMMIT_ID_LENGTH) && sha.chars().all(|c| c.is_ascii_hexdigit())
 }
 
-/// Go `isValidNonZeroSHA40`: a 40-hex SHA that is not all-zero.
-fn is_valid_non_zero_sha40(sha: &str) -> bool {
+/// Go `isValidNonZeroSHA`: a full commit id ([`is_valid_hex_sha`]) that is
+/// not all-zero.
+fn is_valid_non_zero_sha(sha: &str) -> bool {
     let sha = sha.trim();
-    is_valid_hex_sha40(sha) && !is_zero_sha(sha)
+    is_valid_hex_sha(sha) && !is_zero_sha(sha)
 }
 
 fn no_env() -> BTreeMap<String, String> {
@@ -203,7 +205,7 @@ fn git_is_ancestor(
     if let Some(idx) = mb.find(['\n', '\t', ' ']) {
         mb.truncate(idx);
     }
-    if !is_valid_non_zero_sha40(&mb) {
+    if !is_valid_non_zero_sha(&mb) {
         return Err(format!(
             "git merge-base returned unexpected output {}",
             go_quote(&out)
@@ -474,8 +476,8 @@ fn backfill_repo(
         let head = normalize_sha(&ev.head);
         let mut before = normalize_sha(&ev.before);
 
-        // Always require a sane HEAD; otherwise we can't safely insert into gha_commits.sha (varchar(40)).
-        if !is_valid_non_zero_sha40(&head) {
+        // Always require a sane HEAD; otherwise we can't safely insert into gha_commits.sha (varchar(64)).
+        if !is_valid_non_zero_sha(&head) {
             if ctx.debug > 0 {
                 printf!(
                     "Warning: skipping PushEvent {} in {db}/{repo}: invalid/empty/zero head SHA {}\n",
@@ -491,7 +493,7 @@ fn backfill_repo(
         if !LEGACY_UNSAFE_BACKFILL {
             // STRICT mode ("100% sure"):
             // only process events where BOTH BEFORE and HEAD are valid non-zero SHAs.
-            if !is_valid_non_zero_sha40(&before) {
+            if !is_valid_non_zero_sha(&before) {
                 if ctx.debug > 0 {
                     printf!(
                         "Warning: strict mode: skipping PushEvent {} in {db}/{repo}: invalid/empty/zero before SHA {}\n",
@@ -572,7 +574,7 @@ fn backfill_repo(
             // Legacy/best-effort mode (compatible with previous behavior).
             // BEFORE=0/empty is ambiguous. Historically we used payload.size to limit the scan.
             let mut max_needed = 0usize;
-            if before.is_empty() || is_zero_sha(&before) || !is_valid_hex_sha40(&before) {
+            if before.is_empty() || is_zero_sha(&before) || !is_valid_hex_sha(&before) {
                 // Treat missing/zero/invalid BEFORE as 000..0 sentinel for the git range script.
                 before = ZERO_SHA40.to_string();
 
@@ -630,7 +632,7 @@ fn backfill_repo(
                 }
                 // Legacy fallback: at least head commit.
                 shas = match res {
-                    Ok(v) if !(v.is_empty() && is_valid_non_zero_sha40(&head)) => v,
+                    Ok(v) if !(v.is_empty() && is_valid_non_zero_sha(&head)) => v,
                     _ => vec![head.clone()],
                 };
             } else {
@@ -668,7 +670,7 @@ fn backfill_repo(
         }
         for s in &shas {
             let s = normalize_sha(s);
-            if !is_valid_non_zero_sha40(&s) {
+            if !is_valid_non_zero_sha(&s) {
                 if ctx.debug > 0 {
                     printf!(
                         "Warning: skipping invalid/empty/zero SHA for {db}/{repo} PushEvent {}: {}\n",
@@ -745,8 +747,8 @@ insert into gha_commits(
   author_email, committer_name, committer_email, origin
 )
 select
-  $1::varchar(40),$2,$3,$4,
-  not exists(select 1 from gha_commits c2 where c2.sha = $1::varchar(40) limit 1),
+  $1::varchar(64),$2,$3,$4,
+  not exists(select 1 from gha_commits c2 where c2.sha = $1::varchar(64) limit 1),
   $5,$6,$7,$8,$9,$10,
   $11,$12,$13,$14,
   $15,$16,$17,1
@@ -831,7 +833,7 @@ where s.sha = i.sha and s.reason in (1,2)
 
         for sha in &shas {
             let sha = normalize_sha(sha);
-            if !is_valid_non_zero_sha40(&sha) {
+            if !is_valid_non_zero_sha(&sha) {
                 if ctx.debug > 0 {
                     printf!(
                         "Warning: skipping empty/zero SHA for {db}/{repo} PushEvent {}\n",
@@ -2771,7 +2773,7 @@ fn git_list_commits(
     let mut dates: HashMap<String, DateTime<Utc>> = HashMap::new();
     for line in out.split('\n') {
         let fields: Vec<&str> = line.split_whitespace().collect();
-        if fields.is_empty() || !is_valid_non_zero_sha40(fields[0]) {
+        if fields.is_empty() || !is_valid_non_zero_sha(fields[0]) {
             continue;
         }
         shas.push(fields[0].to_string());
@@ -2887,7 +2889,7 @@ fn git_landed_commits(
         &format!("{}^{{commit}}", branch.ref_),
     ])?;
     let tip = normalize_sha(out.trim());
-    if !is_valid_non_zero_sha40(&tip) {
+    if !is_valid_non_zero_sha(&tip) {
         return Err(format!("cannot resolve {}: {:?}", branch.ref_, out.trim()));
     }
 
@@ -2899,7 +2901,7 @@ fn git_landed_commits(
         &branch.ref_,
     ])?;
     let tip = normalize_sha(out.trim());
-    if !is_valid_non_zero_sha40(&tip) {
+    if !is_valid_non_zero_sha(&tip) {
         // every first-parent commit of the branch is newer than the horizon
         return Ok(Vec::new());
     }
@@ -2912,7 +2914,7 @@ fn git_landed_commits(
         &branch.ref_,
     ])?;
     let boundary = normalize_sha(out.trim());
-    let range_spec = if is_valid_non_zero_sha40(&boundary) {
+    let range_spec = if is_valid_non_zero_sha(&boundary) {
         if boundary == tip {
             return Ok(Vec::new());
         }
@@ -2930,7 +2932,7 @@ fn git_landed_commits(
     let mut commits: HashMap<String, Landed> = HashMap::new();
     for line in out.split('\n') {
         let fields: Vec<&str> = line.split_whitespace().collect();
-        if fields.len() < 2 || !is_valid_non_zero_sha40(fields[0]) {
+        if fields.len() < 2 || !is_valid_non_zero_sha(fields[0]) {
             continue;
         }
         let Ok(ts) = fields[fields.len() - 1].parse::<i64>() else {
@@ -2941,7 +2943,7 @@ fn git_landed_commits(
         };
         let parents: Vec<String> = fields[1..fields.len() - 1]
             .iter()
-            .filter(|p| is_valid_non_zero_sha40(p))
+            .filter(|p| is_valid_non_zero_sha(p))
             .map(|p| normalize_sha(p))
             .collect();
         let order = commits.len();
@@ -3109,13 +3111,88 @@ mod tests {
         assert!(is_zero_sha(ZERO_SHA40));
         assert!(is_zero_sha("000"));
         assert!(!is_zero_sha("0001"));
-        assert!(is_valid_hex_sha40(&"a".repeat(40)));
-        assert!(is_valid_hex_sha40(&"F".repeat(40)));
-        assert!(!is_valid_hex_sha40(&"g".repeat(40)));
-        assert!(!is_valid_hex_sha40(&"a".repeat(39)));
-        assert!(is_valid_non_zero_sha40(&format!(" {} ", "b".repeat(40))));
-        assert!(!is_valid_non_zero_sha40(ZERO_SHA40));
+        assert!(is_valid_hex_sha(&"a".repeat(40)));
+        assert!(is_valid_hex_sha(&"F".repeat(40)));
+        assert!(!is_valid_hex_sha(&"g".repeat(40)));
+        assert!(!is_valid_hex_sha(&"a".repeat(39)));
+        assert!(is_valid_non_zero_sha(&format!(" {} ", "b".repeat(40))));
+        assert!(!is_valid_non_zero_sha(ZERO_SHA40));
         assert_eq!(normalize_sha("  ABC "), "abc");
+    }
+
+    /// A full commit id is 40 hex characters in a SHA-1 git repository and 64 in a SHA-256 one
+    /// (the cases of Go `TestValidSHA`).
+    #[test]
+    fn valid_sha_of_both_lengths() {
+        let sha1 = "5e23798a74dd089f87c8b7ba89bb785bd24790ec";
+        let sha256 = "b2c364c0225612a410e8d18d16a3674758291a8cc2c26bf395969c1c6595a9da";
+        // name, id, is_valid_hex_sha, is_valid_non_zero_sha, is_zero_sha
+        let cases: Vec<(&str, String, bool, bool, bool)> = vec![
+            ("SHA-1", sha1.to_string(), true, true, false),
+            ("SHA-256", sha256.to_string(), true, true, false),
+            ("SHA-1 upper case", sha1.to_uppercase(), true, true, false),
+            (
+                "SHA-256 upper case",
+                sha256.to_uppercase(),
+                true,
+                true,
+                false,
+            ),
+            (
+                "SHA-256 with spaces around",
+                format!(" {sha256}\n"),
+                false,
+                true,
+                false,
+            ),
+            (
+                "SHA-1 with spaces around",
+                format!("\t{sha1} "),
+                false,
+                true,
+                false,
+            ),
+            ("zero SHA-1", "0".repeat(40), true, false, true),
+            ("zero SHA-256", "0".repeat(64), true, false, true),
+            ("empty", String::new(), false, false, true),
+            ("spaces", "  ".to_string(), false, false, true),
+            ("39 characters", sha1[..39].to_string(), false, false, false),
+            ("41 characters", format!("{sha1}a"), false, false, false),
+            (
+                "63 characters",
+                sha256[..63].to_string(),
+                false,
+                false,
+                false,
+            ),
+            ("65 characters", format!("{sha256}a"), false, false, false),
+            ("abbreviated", sha256[..12].to_string(), false, false, false),
+            ("not hex, 40", "g".repeat(40), false, false, false),
+            (
+                "not hex, 64",
+                format!("{}x", &sha256[..63]),
+                false,
+                false,
+                false,
+            ),
+            ("two ids", format!("{sha1} {sha1}"), false, false, false),
+        ];
+        for (index, (name, sha, hex, non_zero, zero)) in cases.iter().enumerate() {
+            assert_eq!(
+                (
+                    is_valid_hex_sha(sha),
+                    is_valid_non_zero_sha(sha),
+                    is_zero_sha(sha)
+                ),
+                (*hex, *non_zero, *zero),
+                "test number {} ({name})",
+                index + 1
+            );
+        }
+        assert_eq!(
+            normalize_sha(&format!(" {}\n", sha256.to_uppercase())),
+            sha256
+        );
     }
 
     #[test]

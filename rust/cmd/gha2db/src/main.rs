@@ -33,6 +33,7 @@ use devstatscode::json::{pretty_print_json, try_write_file_0644, write_file_0644
 use devstatscode::map::{strings_map_to_set, strings_set_keys};
 use devstatscode::pg::api::{
     exec_sql, exec_sql_with_err, insert_ignore, n_value, query_sql_with_err, table_exists,
+    widen_commit_id_columns,
 };
 use devstatscode::pg::{fatal_on_pg_err, pg_conn, PgConn, SqlArg};
 use devstatscode::restore::run_event_ids_postprocess;
@@ -1288,6 +1289,14 @@ fn gha2db(args: &[String]) {
         .iter()
         .map(|date| to_ymdh_date(*date))
         .collect();
+
+    // SHA-256 git repositories have 64 character commit ids: a database created with varchar(40)
+    // commit id columns gets them widened before anything is written
+    if ctx.db_out {
+        let con = pg_conn(&ctx);
+        widen_commit_id_columns(&con, &ctx);
+        con.close();
+    }
 
     let hider = maybe_hide_func(sha_map);
     let flt = Filters {

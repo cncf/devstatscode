@@ -1354,6 +1354,14 @@ func gha2db(args []string) {
 		skipDates[lib.ToYMDHDate(date)] = struct{}{}
 	}
 
+	// SHA-256 git repositories have 64 character commit ids: a database created with varchar(40) commit id
+	// columns gets them widened before anything is written
+	if ctx.DBOut {
+		con := lib.PgConn(&ctx)
+		lib.WidenCommitIDColumns(con, &ctx)
+		lib.FatalOnError(con.Close())
+	}
+
 	igc := 0
 	maybeGC := func() {
 		igc++

@@ -497,6 +497,185 @@ func CompactTableWithLockTimeout(con *sql.DB, ctx *Ctx, table, lockTimeout strin
 	return true
 }
 
+// CommitIDLength - git commit ids are stored as hex text: 40 characters in a SHA-1 repository, 64 in a SHA-256 one
+const CommitIDLength = 64
+
+// CommitIDLockTimeout - how long WidenCommitIDColumns waits for the exclusive lock on a table (PostgreSQL interval)
+const CommitIDLockTimeout = "15s"
+
+// commitIDColumns - the columns that hold git commit ids (table, column), in the order they are reported
+var commitIDColumns = [][2]string{
+	{"gha_branches", "sha"},
+	{"gha_comments", "commit_id"},
+	{"gha_comments", "original_commit_id"},
+	{"gha_commits", "sha"},
+	{"gha_commits_files", "sha"},
+	{"gha_commits_roles", "sha"},
+	{"gha_events_commits_files", "sha"},
+	{"gha_pages", "sha"},
+	{"gha_payloads", "befor"},
+	{"gha_payloads", "commit"},
+	{"gha_payloads", "head"},
+	{"gha_pull_requests", "base_sha"},
+	{"gha_pull_requests", "head_sha"},
+	{"gha_pull_requests", "merge_commit_sha"},
+	{"gha_reviews", "commit_id"},
+	{"gha_skip_commits", "sha"},
+}
+
+// narrowCommitIDColumnsSQL - which of commitIDColumns are varchar(n) with n < CommitIDLength in an ordinary public
+// table (a column of another type, also text or varchar without a limit, is left alone)
+func narrowCommitIDColumnsSQL() string {
+	pairs := make([]string, 0, len(commitIDColumns))
+	for _, tc := range commitIDColumns {
+		pairs = append(pairs, "('"+tc[0]+"', '"+tc[1]+"')")
+	}
+	return "select c.relname::text, a.attname::text from pg_class c " +
+		"join pg_namespace n on n.oid = c.relnamespace join pg_attribute a on a.attrelid = c.oid " +
+		"where n.nspname = 'public' and c.relkind = 'r' and a.attnum > 0 and not a.attisdropped " +
+		"and a.atttypid = 'character varying'::regtype " +
+		fmt.Sprintf("and a.atttypmod > 0 and a.atttypmod < %d ", CommitIDLength+4) +
+		"and (c.relname::text, a.attname::text) in (" + strings.Join(pairs, ", ") + ")"
+}
+
+// scanNarrowCommitIDColumns - the result of narrowCommitIDColumnsSQL as table -> columns, in commitIDColumns order
+func scanNarrowCommitIDColumns(rows *sql.Rows) (map[string][]string, error) {
+	defer func() { _ = rows.Close() }()
+	found := make(map[[2]string]struct{})
+	for rows.Next() {
+		var tc [2]string
+		err := rows.Scan(&tc[0], &tc[1])
+		if err != nil {
+			return nil, err
+		}
+		found[tc] = struct{}{}
+	}
+	err := rows.Err()
+	if err != nil {
+		return nil, err
+	}
+	narrow := make(map[string][]string)
+	for _, tc := range commitIDColumns {
+		if _, ok := found[tc]; ok {
+			narrow[tc[0]] = append(narrow[tc[0]], tc[1])
+		}
+	}
+	return narrow, nil
+}
+
+// widenCommitIDColumnsTx - widens the narrow commit id columns of one table in a single transaction
+// returns the widened columns and the reason why nothing was done ("" on success; "-" when, under the lock,
+// there is nothing to do: another process did it meanwhile)
+func widenCommitIDColumnsTx(con *sql.DB, ctx *Ctx, table, lockTimeout string) (columns []string, reason string) {
+	tx, err := con.Begin()
+	if err != nil {
+		reason = err.Error()
+		return
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tx.Rollback()
+		}
+	}()
+	qTable := "public." + pgQuoteIdent(table)
+	_, err = ExecSQLTx(tx, ctx, "set local lock_timeout = '"+strings.Replace(lockTimeout, "'", "''", -1)+"'")
+	if err != nil {
+		reason = err.Error()
+		return
+	}
+	_, err = ExecSQLTx(tx, ctx, "lock table "+qTable+" in access exclusive mode")
+	if err != nil {
+		var pqErr *pq.Error
+		if errors.As(err, &pqErr) && pqErr.Code == "55P03" {
+			reason = "could not lock it within " + lockTimeout
+			return
+		}
+		reason = err.Error()
+		return
+	}
+	rows, err := QuerySQLTx(tx, ctx, narrowCommitIDColumnsSQL())
+	if err != nil {
+		reason = err.Error()
+		return
+	}
+	narrow, err := scanNarrowCommitIDColumns(rows)
+	if err != nil {
+		reason = err.Error()
+		return
+	}
+	columns = narrow[table]
+	if len(columns) == 0 {
+		reason = "-"
+		return
+	}
+	alters := make([]string, 0, len(columns))
+	for _, column := range columns {
+		alters = append(alters, fmt.Sprintf("alter column %s type varchar(%d)", pgQuoteIdent(column), CommitIDLength))
+	}
+	_, err = ExecSQLTx(tx, ctx, "alter table "+qTable+" "+strings.Join(alters, ", "))
+	if err != nil {
+		reason = err.Error()
+		return
+	}
+	err = tx.Commit()
+	if err != nil {
+		reason = err.Error()
+		return
+	}
+	committed = true
+	return
+}
+
+// WidenCommitIDColumns - makes the commit id columns of an existing database hold the 64 character ids of SHA-256
+// git repositories. Structure creates them as varchar(CommitIDLength); a database created before that has
+// varchar(40) columns, where such an id fails with "value too long for type character varying(40)".
+// The columns of commitIDColumns that are still narrower are widened: a change of the table definition only (the
+// table and its indexes are not rewritten), one transaction per table under an exclusive table lock.
+// A database with nothing to widen costs one catalog query and prints nothing.
+// It never fails the caller: a table that cannot be changed keeps its columns and a warning is printed.
+// Returns the number of widened columns.
+func WidenCommitIDColumns(con *sql.DB, ctx *Ctx) int {
+	return WidenCommitIDColumnsWithLockTimeout(con, ctx, CommitIDLockTimeout)
+}
+
+// WidenCommitIDColumnsWithLockTimeout - WidenCommitIDColumns waiting for each table lock for at most lockTimeout
+// (PostgreSQL interval)
+func WidenCommitIDColumnsWithLockTimeout(con *sql.DB, ctx *Ctx, lockTimeout string) (widened int) {
+	rows, err := QuerySQL(con, ctx, narrowCommitIDColumnsSQL())
+	if err != nil {
+		Printf("Warning: cannot check the commit id columns: %+v\n", err)
+		return
+	}
+	narrow, err := scanNarrowCommitIDColumns(rows)
+	if err != nil {
+		Printf("Warning: cannot check the commit id columns: %+v\n", err)
+		return
+	}
+	done := make(map[string]struct{})
+	for _, tc := range commitIDColumns {
+		table := tc[0]
+		if _, ok := done[table]; ok || len(narrow[table]) == 0 {
+			continue
+		}
+		done[table] = struct{}{}
+		columns, reason := widenCommitIDColumnsTx(con, ctx, table, lockTimeout)
+		if reason == "-" {
+			continue
+		}
+		if reason != "" {
+			Printf(
+				"Warning: cannot widen commit id column(s) of '%s' table to varchar(%d) (%s): %s\n",
+				table, CommitIDLength, strings.Join(narrow[table], ", "), reason,
+			)
+			continue
+		}
+		Printf("Widened commit id column(s) of '%s' table to varchar(%d): %s\n", table, CommitIDLength, strings.Join(columns, ", "))
+		widened += len(columns)
+	}
+	return
+}
+
 // DropLeastUsedCol - drops two least used columns from table
 // con - connection
 // ctx - context

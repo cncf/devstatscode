@@ -1368,6 +1368,205 @@ pub fn compact_table_with_lock_timeout(
     true
 }
 
+/// Go `CommitIDLength`: git commit ids are stored as hex text — 40 characters
+/// in a SHA-1 repository, 64 in a SHA-256 one.
+pub const COMMIT_ID_LENGTH: usize = 64;
+
+/// Go `CommitIDLockTimeout`: how long [`widen_commit_id_columns`] waits for
+/// the exclusive lock on a table (PostgreSQL interval).
+pub const COMMIT_ID_LOCK_TIMEOUT: &str = "15s";
+
+/// Go `commitIDColumns`: the columns that hold git commit ids (table,
+/// column), in the order they are reported.
+const COMMIT_ID_COLUMNS: [(&str, &str); 16] = [
+    ("gha_branches", "sha"),
+    ("gha_comments", "commit_id"),
+    ("gha_comments", "original_commit_id"),
+    ("gha_commits", "sha"),
+    ("gha_commits_files", "sha"),
+    ("gha_commits_roles", "sha"),
+    ("gha_events_commits_files", "sha"),
+    ("gha_pages", "sha"),
+    ("gha_payloads", "befor"),
+    ("gha_payloads", "commit"),
+    ("gha_payloads", "head"),
+    ("gha_pull_requests", "base_sha"),
+    ("gha_pull_requests", "head_sha"),
+    ("gha_pull_requests", "merge_commit_sha"),
+    ("gha_reviews", "commit_id"),
+    ("gha_skip_commits", "sha"),
+];
+
+/// Go `narrowCommitIDColumnsSQL`: which of [`COMMIT_ID_COLUMNS`] are
+/// `varchar(n)` with `n < COMMIT_ID_LENGTH` in an ordinary public table (a
+/// column of another type, also `text` or `varchar` without a limit, is left
+/// alone).
+fn narrow_commit_id_columns_sql() -> String {
+    let pairs: Vec<String> = COMMIT_ID_COLUMNS
+        .iter()
+        .map(|(table, column)| format!("('{}', '{}')", table, column))
+        .collect();
+    format!(
+        "select c.relname::text, a.attname::text from pg_class c \
+         join pg_namespace n on n.oid = c.relnamespace join pg_attribute a on a.attrelid = c.oid \
+         where n.nspname = 'public' and c.relkind = 'r' and a.attnum > 0 and not a.attisdropped \
+         and a.atttypid = 'character varying'::regtype \
+         and a.atttypmod > 0 and a.atttypmod < {} \
+         and (c.relname::text, a.attname::text) in ({})",
+        COMMIT_ID_LENGTH + 4,
+        pairs.join(", ")
+    )
+}
+
+/// Go `scanNarrowCommitIDColumns`: the result of
+/// [`narrow_commit_id_columns_sql`] as table -> columns, both in
+/// [`COMMIT_ID_COLUMNS`] order.
+fn scan_narrow_commit_id_columns(
+    mut rows: Rows<'_>,
+) -> Result<Vec<(&'static str, Vec<&'static str>)>, PgError> {
+    let mut found: HashSet<(String, String)> = HashSet::new();
+    let (mut table, mut column) = (String::new(), String::new());
+    while rows.next() {
+        rows.scan(&mut [&mut table, &mut column])?;
+        found.insert((table.clone(), column.clone()));
+    }
+    rows.err()?;
+    let mut narrow: Vec<(&'static str, Vec<&'static str>)> = Vec::new();
+    for (table, column) in COMMIT_ID_COLUMNS {
+        if !found.contains(&(table.to_string(), column.to_string())) {
+            continue;
+        }
+        match narrow.last_mut() {
+            Some((last, columns)) if *last == table => columns.push(column),
+            _ => narrow.push((table, vec![column])),
+        }
+    }
+    Ok(narrow)
+}
+
+/// Go `widenCommitIDColumnsTx`: widens the narrow commit id columns of one
+/// table in a single transaction. Returns the widened columns, or the reason
+/// why nothing was done (`"-"` when, under the lock, there is nothing to do:
+/// another process did it meanwhile).
+fn widen_commit_id_columns_tx(
+    con: &PgConn,
+    ctx: &Ctx,
+    table: &str,
+    lock_timeout: &str,
+) -> Result<Vec<&'static str>, String> {
+    let mut tx = con.begin().map_err(|e| e.to_string())?;
+    let q_table = format!("public.{}", pg_quote_ident(table));
+    exec_sql_tx(
+        &mut tx,
+        ctx,
+        &format!(
+            "set local lock_timeout = '{}'",
+            lock_timeout.replace('\'', "''")
+        ),
+        &[],
+    )
+    .map_err(|e| e.to_string())?;
+    if let Err(e) = exec_sql_tx(
+        &mut tx,
+        ctx,
+        &format!("lock table {} in access exclusive mode", q_table),
+        &[],
+    ) {
+        return Err(if e.code() == "55P03" {
+            format!("could not lock it within {}", lock_timeout)
+        } else {
+            e.to_string()
+        });
+    }
+    let narrow = {
+        let rows = query_sql_tx(&mut tx, ctx, &narrow_commit_id_columns_sql(), &[])
+            .map_err(|e| e.to_string())?;
+        scan_narrow_commit_id_columns(rows).map_err(|e| e.to_string())?
+    };
+    let columns = match narrow.into_iter().find(|(t, _)| *t == table) {
+        Some((_, columns)) => columns,
+        None => return Err("-".to_string()),
+    };
+    let alters: Vec<String> = columns
+        .iter()
+        .map(|column| {
+            format!(
+                "alter column {} type varchar({})",
+                pg_quote_ident(column),
+                COMMIT_ID_LENGTH
+            )
+        })
+        .collect();
+    exec_sql_tx(
+        &mut tx,
+        ctx,
+        &format!("alter table {} {}", q_table, alters.join(", ")),
+        &[],
+    )
+    .map_err(|e| e.to_string())?;
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(columns)
+}
+
+/// Go `WidenCommitIDColumns`: makes the commit id columns of an existing
+/// database hold the 64 character ids of SHA-256 git repositories.
+/// `structure` creates them as `varchar(COMMIT_ID_LENGTH)`; a database
+/// created before that has `varchar(40)` columns, where such an id fails with
+/// "value too long for type character varying(40)". The columns of
+/// [`COMMIT_ID_COLUMNS`] that are still narrower are widened: a change of the
+/// table definition only (the table and its indexes are not rewritten), one
+/// transaction per table under an exclusive table lock. A database with
+/// nothing to widen costs one catalog query and prints nothing. It never
+/// fails the caller: a table that cannot be changed keeps its columns and a
+/// warning is printed. Returns the number of widened columns.
+pub fn widen_commit_id_columns(con: &PgConn, ctx: &Ctx) -> usize {
+    widen_commit_id_columns_with_lock_timeout(con, ctx, COMMIT_ID_LOCK_TIMEOUT)
+}
+
+/// Go `WidenCommitIDColumnsWithLockTimeout`: [`widen_commit_id_columns`]
+/// waiting for each table lock for at most `lock_timeout` (PostgreSQL
+/// interval).
+pub fn widen_commit_id_columns_with_lock_timeout(
+    con: &PgConn,
+    ctx: &Ctx,
+    lock_timeout: &str,
+) -> usize {
+    let narrow = match query_sql(con, ctx, &narrow_commit_id_columns_sql(), &[])
+        .and_then(scan_narrow_commit_id_columns)
+    {
+        Ok(narrow) => narrow,
+        Err(err) => {
+            printf!("Warning: cannot check the commit id columns: {}\n", err);
+            return 0;
+        }
+    };
+    let mut widened = 0;
+    for (table, narrow_columns) in narrow {
+        match widen_commit_id_columns_tx(con, ctx, table, lock_timeout) {
+            Ok(columns) => {
+                printf!(
+                    "Widened commit id column(s) of '{}' table to varchar({}): {}\n",
+                    table,
+                    COMMIT_ID_LENGTH,
+                    columns.join(", ")
+                );
+                widened += columns.len();
+            }
+            Err(reason) if reason == "-" => {}
+            Err(reason) => {
+                printf!(
+                    "Warning: cannot widen commit id column(s) of '{}' table to varchar({}) ({}): {}\n",
+                    table,
+                    COMMIT_ID_LENGTH,
+                    narrow_columns.join(", "),
+                    reason
+                );
+            }
+        }
+    }
+    widened
+}
+
 fn go_float_slice(vals: &[f64]) -> String {
     let strs: Vec<String> = vals.iter().map(|f| gofmt::float(*f)).collect();
     gofmt::slice(&strs)

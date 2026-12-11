@@ -672,6 +672,277 @@ func TestCompactTable(t *testing.T) {
 	exec("alter table \"sfull\" add column \"Envoy\" double precision not null default 0.0")
 }
 
+// TestWidenCommitIDColumns - a database created with varchar(40) commit id columns gets them widened to hold the
+// 64 character ids of SHA-256 git repositories: only the listed columns, without rewriting tables or indexes,
+// never failing the caller
+func TestWidenCommitIDColumns(t *testing.T) {
+	var ctx lib.Ctx
+	ctx.Init()
+	ctx.TestMode = true
+
+	// Do not allow to run tests in "gha" database
+	if ctx.PgDB != "dbtest" {
+		t.Errorf("tests can only be run on \"dbtest\" database")
+		return
+	}
+	lib.DropDatabaseIfExists(&ctx)
+	if !lib.CreateDatabaseIfNeeded(&ctx) {
+		t.Errorf("failed to create database \"%s\"", ctx.PgDB)
+	}
+	defer func() {
+		lib.DropDatabaseIfExists(&ctx)
+	}()
+	// The real structure with its indexes (no postprocess scripts)
+	ctx.Table, ctx.Index, ctx.Tools = true, true, false
+	lib.Structure(&ctx)
+	c := lib.PgConn(&ctx)
+	defer func() { lib.FatalOnError(c.Close()) }()
+	exec := func(sqls ...string) {
+		for _, s := range sqls {
+			lib.ExecSQLWithErr(c, &ctx, s)
+		}
+	}
+	columns := [][2]string{
+		{"gha_branches", "sha"}, {"gha_comments", "commit_id"}, {"gha_comments", "original_commit_id"},
+		{"gha_commits", "sha"}, {"gha_commits_files", "sha"}, {"gha_commits_roles", "sha"},
+		{"gha_events_commits_files", "sha"}, {"gha_pages", "sha"}, {"gha_payloads", "befor"},
+		{"gha_payloads", "commit"}, {"gha_payloads", "head"}, {"gha_pull_requests", "base_sha"},
+		{"gha_pull_requests", "head_sha"}, {"gha_pull_requests", "merge_commit_sha"}, {"gha_reviews", "commit_id"},
+		{"gha_skip_commits", "sha"},
+	}
+	// types - the type of every commit id column, "-" when the column is missing
+	types := func() map[[2]string]string {
+		ret := make(map[[2]string]string)
+		for _, tc := range columns {
+			ret[tc] = "-"
+		}
+		rows := lib.QuerySQLWithErr(
+			c, &ctx,
+			"select table_name, column_name, data_type || coalesce('(' || character_maximum_length || ')', '') "+
+				"from information_schema.columns where table_schema = 'public'",
+		)
+		defer func() { lib.FatalOnError(rows.Close()) }()
+		for rows.Next() {
+			var (
+				tc [2]string
+				ty string
+			)
+			lib.FatalOnError(rows.Scan(&tc[0], &tc[1], &ty))
+			if _, ok := ret[tc]; ok {
+				ret[tc] = ty
+			}
+		}
+		lib.FatalOnError(rows.Err())
+		return ret
+	}
+	// expect - every commit id column has the wide type, except the listed ones
+	expect := func(what string, except map[[2]string]string) {
+		for tc, ty := range types() {
+			want := "character varying(64)"
+			if e, ok := except[tc]; ok {
+				want = e
+			}
+			if ty != want {
+				t.Errorf("%s: %s.%s is %s, expected %s", what, tc[0], tc[1], ty, want)
+			}
+		}
+	}
+	// narrowAll - the columns as every database created before had them
+	narrowAll := func() {
+		for _, tc := range columns {
+			exec("alter table " + tc[0] + " alter column " + tc[1] + " type varchar(40)")
+		}
+	}
+	// storage - the files of every table and index: an unchanged one was not rewritten or rebuilt
+	storage := func() string {
+		ret := ""
+		lib.FatalOnError(
+			lib.QueryRowSQL(
+				c, &ctx,
+				"select string_agg(c.relname || '=' || c.relfilenode, ',' order by c.relname) from pg_class c "+
+					"join pg_namespace n on n.oid = c.relnamespace where n.nspname = 'public' and c.relkind in ('r', 'i')",
+			).Scan(&ret),
+		)
+		return ret
+	}
+	sha1 := strings.Repeat("a", 40)
+	sha256 := strings.Repeat("b", 64)
+	insertSkip := "insert into gha_skip_commits(sha, dt, reason) values($1, '2026-12-08', 1)"
+	widen := func(what string, expected int) {
+		if got := lib.WidenCommitIDColumnsWithLockTimeout(c, &ctx, "200ms"); got != expected {
+			t.Errorf("%s: expected %d widened columns, got %d", what, expected, got)
+		}
+	}
+
+	// A new database: Structure creates the columns wide, nothing to do
+	expect("new structure", nil)
+	if got := lib.WidenCommitIDColumns(c, &ctx); got != 0 {
+		t.Errorf("new structure: expected nothing to widen, got %d", got)
+	}
+	if _, err := lib.ExecSQL(c, &ctx, insertSkip, sha256); err != nil {
+		t.Errorf("new structure: a 64 character id must fit: %+v", err)
+	}
+	exec("delete from gha_skip_commits")
+
+	// A database created before: varchar(40), a 64 character id is refused (the production failure)
+	narrowAll()
+	all40 := make(map[[2]string]string)
+	for _, tc := range columns {
+		all40[tc] = "character varying(40)"
+	}
+	expect("old structure", all40)
+	exec(
+		"insert into gha_skip_commits(sha, dt, reason) values('"+sha1+"', '2026-12-08', 1)",
+		"insert into gha_branches(sha, event_id, dup_created_at) values('"+sha1+"', 1, '2026-12-08')",
+		"insert into gha_commits_files(sha, path, size, dt) select md5(i::text) || left(md5(i::text), 8), 'f' || i, i, '2026-12-08' "+
+			"from generate_series(1, 2000) i",
+	)
+	_, err := lib.ExecSQL(c, &ctx, insertSkip, sha256)
+	if err == nil || !strings.Contains(err.Error(), "value too long for type character varying(40)") {
+		t.Errorf("old structure: expected 'value too long for type character varying(40)', got: %+v", err)
+	}
+	before := storage()
+
+	// Another session holds a lock on one table: that table waits for the next run, the others are widened
+	tx, err := c.Begin()
+	lib.FatalOnError(err)
+	lib.ExecSQLTxWithErr(tx, &ctx, "lock table gha_commits in access share mode")
+	widen("one table locked", 15)
+	expect("one table locked", map[[2]string]string{{"gha_commits", "sha"}: "character varying(40)"})
+	lib.FatalOnError(tx.Rollback())
+	widen("lock released", 1)
+	expect("widened", nil)
+	widen("nothing left", 0)
+
+	// Only the table definitions changed: no table and no index was rewritten, the rows are the same
+	if after := storage(); after != before {
+		t.Errorf("tables or indexes were rewritten:\nbefore: %s\nafter:  %s", before, after)
+	}
+	rows := 0
+	lib.FatalOnError(
+		lib.QueryRowSQL(
+			c, &ctx,
+			"select (select count(*) from gha_skip_commits where sha = $1) + (select count(*) from gha_branches where sha = $1) + "+
+				"(select count(*) from gha_commits_files where length(sha) = 40)",
+			sha1,
+		).Scan(&rows),
+	)
+	if rows != 2002 {
+		t.Errorf("expected the 2002 rows stored before, got %d", rows)
+	}
+	// 64 character ids fit now, in every column
+	exec(
+		"insert into gha_skip_commits(sha, dt, reason) values('"+sha256+"', '2026-12-08', 1)",
+		"insert into gha_branches(sha, event_id, dup_created_at) values('"+sha256+"', 2, '2026-12-08')",
+		"insert into gha_commits_files(sha, path, size, dt) values('"+sha256+"', 'f', 1, '2026-12-08')",
+		"insert into gha_commits_roles(sha, event_id, role, dup_repo_id, dup_repo_name, dup_created_at) values('"+sha256+"', 2, 'Author', 1, 'o/r', '2026-12-08')",
+		"insert into gha_events_commits_files(sha, event_id, path, size, dt, dup_repo_id, dup_repo_name) values('"+sha256+"', 2, 'f', 1, '2026-12-08', 1, 'o/r')",
+		"insert into gha_pages(sha, event_id, action, title, dup_actor_id, dup_actor_login, dup_repo_id, dup_repo_name, dup_type, dup_created_at) "+
+			"values('"+sha256+"', 2, 'edited', 'Home', 1, 'a', 1, 'o/r', 'GollumEvent', '2026-12-08')",
+		"insert into gha_payloads(event_id, head, befor, commit, dup_actor_login, dup_repo_id, dup_repo_name, dup_type, dup_created_at) "+
+			"values(2, '"+sha256+"', '"+sha256+"', '"+sha256+"', 'a', 1, 'o/r', 'PushEvent', '2026-12-08')",
+		"insert into gha_commits(sha, event_id, author_name, message, is_distinct, dup_actor_id, dup_actor_login, dup_repo_id, dup_repo_name, dup_type, dup_created_at) "+
+			"values('"+sha256+"', 2, 'a', 'm', true, 1, 'a', 1, 'o/r', 'PushEvent', '2026-12-08')",
+		"insert into gha_comments(id, event_id, body, created_at, updated_at, user_id, commit_id, original_commit_id, dup_actor_id, dup_actor_login, dup_repo_id, dup_repo_name, dup_type, dup_created_at, dup_user_login) "+
+			"values(1, 2, 'b', '2026-12-08', '2026-12-08', 1, '"+sha256+"', '"+sha256+"', 1, 'a', 1, 'o/r', 'PullRequestReviewCommentEvent', '2026-12-08', 'a')",
+		"insert into gha_pull_requests(id, event_id, user_id, base_sha, head_sha, merge_commit_sha, number, state, title, created_at, updated_at, dup_actor_id, dup_actor_login, dup_repo_id, dup_repo_name, dup_type, dup_created_at, dup_user_login) "+
+			"values(1, 2, 1, '"+sha256+"', '"+sha256+"', '"+sha256+"', 1, 'open', 't', '2026-12-08', '2026-12-08', 1, 'a', 1, 'o/r', 'PullRequestEvent', '2026-12-08', 'a')",
+		"insert into gha_reviews(id, user_id, commit_id, submitted_at, author_association, state, event_id, dup_actor_id, dup_actor_login, dup_repo_id, dup_repo_name, dup_type, dup_created_at, dup_user_login) "+
+			"values(1, 1, '"+sha256+"', '2026-12-08', 'MEMBER', 'APPROVED', 2, 1, 'a', 1, 'o/r', 'PullRequestReviewEvent', '2026-12-08', 'a')",
+	)
+	stored := 0
+	lib.FatalOnError(
+		lib.QueryRowSQL(
+			c, &ctx,
+			"select (select count(*) from gha_skip_commits where sha = $1) + (select count(*) from gha_branches where sha = $1) + "+
+				"(select count(*) from gha_commits_files where sha = $1) + (select count(*) from gha_commits_roles where sha = $1) + "+
+				"(select count(*) from gha_events_commits_files where sha = $1) + (select count(*) from gha_pages where sha = $1) + "+
+				"(select count(*) from gha_payloads where head = $1 and befor = $1 and commit = $1) + "+
+				"(select count(*) from gha_commits where sha = $1) + "+
+				"(select count(*) from gha_comments where commit_id = $1 and original_commit_id = $1) + "+
+				"(select count(*) from gha_pull_requests where base_sha = $1 and head_sha = $1 and merge_commit_sha = $1) + "+
+				"(select count(*) from gha_reviews where commit_id = $1)",
+			sha256,
+		).Scan(&stored),
+	)
+	if stored != 11 {
+		t.Errorf("expected 11 rows with the 64 character id, got %d", stored)
+	}
+
+	// Columns that are not varchar(n) with n < 64 are left alone: text, varchar without a limit, a wider varchar
+	exec(
+		"delete from gha_pages",
+		"delete from gha_payloads",
+		"alter table gha_skip_commits alter column sha type text",
+		"alter table gha_branches alter column sha type varchar",
+		"alter table gha_reviews alter column commit_id type varchar(100)",
+		"alter table gha_pages alter column sha type varchar(41)",
+	)
+	widen("other types", 1)
+	expect("other types", map[[2]string]string{
+		{"gha_skip_commits", "sha"}: "text", {"gha_branches", "sha"}: "character varying",
+		{"gha_reviews", "commit_id"}: "character varying(100)",
+	})
+
+	// A missing table and a missing column are no problem; a column of the same name in another table is not touched
+	exec(
+		"drop table gha_pages",
+		"alter table gha_payloads drop column commit",
+		"create table other_table(sha varchar(40), commit_id varchar(40))",
+		"alter table gha_payloads alter column head type varchar(40)",
+	)
+	widen("missing table and column", 1)
+	expect("missing table and column", map[[2]string]string{
+		{"gha_skip_commits", "sha"}: "text", {"gha_branches", "sha"}: "character varying",
+		{"gha_reviews", "commit_id"}: "character varying(100)", {"gha_pages", "sha"}: "-", {"gha_payloads", "commit"}: "-",
+	})
+	other := ""
+	lib.FatalOnError(
+		lib.QueryRowSQL(
+			c, &ctx,
+			"select string_agg(character_maximum_length::text, ',') from information_schema.columns where table_name = 'other_table'",
+		).Scan(&other),
+	)
+	if other != "40,40" {
+		t.Errorf("a table that is not listed was changed: %s", other)
+	}
+
+	// A table that cannot be changed (a view uses the column) keeps its column, the caller goes on
+	exec(
+		"delete from gha_commits",
+		"delete from gha_reviews",
+		"alter table gha_commits alter column sha type varchar(40)",
+		"alter table gha_reviews alter column commit_id type varchar(40)",
+		"create view commits_view as select sha from gha_commits",
+	)
+	widen("a view uses the column", 1)
+	exec("drop view commits_view")
+	widen("the view is gone", 1)
+
+	// Many tools start at once on a database created before: every column is widened exactly once
+	exec("drop table other_table")
+	lib.Structure(&ctx)
+	narrowAll()
+	results := make([]int, 8)
+	wg := sync.WaitGroup{}
+	for i := range results {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			results[i] = lib.WidenCommitIDColumnsWithLockTimeout(c, &ctx, "30s")
+		}(i)
+	}
+	wg.Wait()
+	total := 0
+	for _, result := range results {
+		total += result
+	}
+	if total != len(columns) {
+		t.Errorf("concurrent callers: expected %d widened columns in total, got %d (%v)", len(columns), total, results)
+	}
+	expect("concurrent callers", nil)
+}
+
 // TestRepoNameAt - the name a repository had at a given time comes from the native GH Archive events:
 // the name of the first native event of the repository id at or after that time, else the current name
 func TestRepoNameAt(t *testing.T) {

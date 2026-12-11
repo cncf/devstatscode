@@ -26,7 +26,7 @@ use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 use devstats_compat::github::{FakeGitHub, Logged, Scripted};
-use devstats_compat::pg::{self as cpg, TestDb};
+use devstats_compat::pg::{self as cpg, TestDb, NARROW_COMMIT_IDS, WIDENED_COMMIT_IDS};
 use devstats_compat::{fixture, go_binary, is_go_duration, run, rust_binary, Invocation, Outcome};
 use regex::Regex;
 use serde_json::{json, Value};
@@ -12876,5 +12876,179 @@ fn after_ten_lost_calls_a_failing_call_is_not_tried_again() {
             ),
         );
         assert_eq!(s.code(0), Some(3));
+    });
+}
+
+// ---------------------------------------------------------------------------
+// SHA-256 git repositories: 64 character commit ids
+// ---------------------------------------------------------------------------
+
+/// The position of the eleven "Widened commit id column(s)" lines of a run:
+/// they come in one block, in table order.
+fn widened_block(lines: &[String]) -> usize {
+    let first = lines
+        .iter()
+        .position(|l| l == WIDENED_COMMIT_IDS[0])
+        .unwrap_or_else(|| panic!("no widening line in {lines:#?}"));
+    assert_eq!(
+        lines[first..first + WIDENED_COMMIT_IDS.len()],
+        WIDENED_COMMIT_IDS.map(String::from),
+        "{lines:#?}"
+    );
+    first
+}
+
+#[test]
+fn sha256_commit_ids_widen_a_database_created_before() {
+    // The GitHub API returns 64 character ids for a repository with SHA-256 object ids
+    // (production: kubevela/aws-auth-provider, 2026-12). ghapi2db run on its own (a backfill)
+    // on a database with the old varchar(40) columns widens them first, then stores the pull
+    // request with its ids in full.
+    let pr = IssueSpec::new(7002, 2).pr();
+    let pr_b = pr.clone();
+    let (base, head, merge) = ("a".repeat(64), "b".repeat(64), "1".repeat(64));
+    let (base_b, head_b, merge_b) = (base.clone(), head.clone(), merge.clone());
+    let sides = check(
+        Case::new("sha256_ev", Pass::Events)
+            .seed(NARROW_COMMIT_IDS)
+            .setup(move |gh| {
+                gh.get_ok(
+                    &events_path(REPO),
+                    &json!([issue_event(
+                        5002,
+                        Some("closed"),
+                        (11, "alice"),
+                        "2020-05-01T10:00:00Z",
+                        Some(&pr)
+                    )]),
+                );
+                let mut v = pr_json(&pr_b);
+                v["base"]["sha"] = json!(base_b.as_str());
+                v["head"]["sha"] = json!(head_b.as_str());
+                v["merge_commit_sha"] = json!(merge_b.as_str());
+                gh.get_ok(&pr_path(REPO, 2), &v);
+            })
+            .runs(2),
+    );
+    both(&sides, |s| {
+        assert_eq!(s.code(0), Some(0));
+        assert_eq!(s.code(1), Some(0));
+        let lines = s.lines(0);
+        let first = widened_block(&lines);
+        // before anything is asked from GitHub or written
+        let events_part = lines.iter().position(|l| l == EVENTS_PART).unwrap();
+        assert!(first < events_part, "{lines:#?}");
+        s.expect_no_prefix(0, "Warning: cannot");
+        // the second run has nothing to widen
+        s.expect_no_prefix(1, "Widened commit id column(s)");
+        s.expect_no_prefix(1, "Warning: cannot");
+        let con = s.db.conn();
+        assert_eq!(cpg::not_wide_commit_ids(&con), Vec::<String>::new());
+        con.close();
+        assert_eq!(
+            s.query("select number, base_sha, head_sha, merge_commit_sha from gha_pull_requests"),
+            vec![vec![
+                "2".to_string(),
+                base.clone(),
+                head.clone(),
+                merge.clone()
+            ]]
+        );
+    });
+}
+
+#[test]
+fn sha256_commit_ids_in_restored_comments_and_reviews() {
+    // The restore passes store the commit id of review comments, commit comments and reviews:
+    // 64 characters for a SHA-256 repository, on a database with the old columns.
+    let sha = "c".repeat(64);
+    let sha_b = sha.clone();
+    let sides = check(
+        Case::new("sha256_rc", Pass::Comments)
+            .seed(NARROW_COMMIT_IDS)
+            .seed(&issue_and_pr_seed())
+            .setup(move |gh| {
+                gh.get_ok(&issue_comments_path(REPO), &json!([]));
+                let mut review_comment = review_comment_json(
+                    91001,
+                    2,
+                    (12, "bob"),
+                    "2020-05-02T10:00:00Z",
+                    "Nit",
+                    Some(95001),
+                );
+                review_comment["commit_id"] = json!(sha_b.as_str());
+                review_comment["original_commit_id"] = json!(sha_b.as_str());
+                gh.get_ok(&review_comments_path(REPO), &json!([review_comment]));
+                let mut commit_comment =
+                    commit_comment_json(92002, (11, "alice"), "2020-05-03T10:00:00Z", "LGTM");
+                commit_comment["commit_id"] = json!(sha_b.as_str());
+                gh.get_ok(&commit_comments_path(REPO), &json!([commit_comment]));
+            }),
+    );
+    both(&sides, |s| {
+        assert_eq!(s.code(0), Some(0));
+        widened_block(&s.lines(0));
+        s.expect_line(
+            0,
+            "ghapi2db comments restore: processed 1 repos, 3 pages, checked 2, restored 2",
+        );
+        assert_eq!(
+            s.query("select id, coalesce(commit_id, '-'), coalesce(original_commit_id, '-'), dup_type from gha_comments order by id"),
+            vec![
+                vec![
+                    "91001".to_string(),
+                    sha.clone(),
+                    sha.clone(),
+                    "PullRequestReviewCommentEvent".to_string()
+                ],
+                vec![
+                    "92002".to_string(),
+                    sha.clone(),
+                    "-".to_string(),
+                    "CommitCommentEvent".to_string()
+                ],
+            ]
+        );
+    });
+    // reviews
+    let sha = "d".repeat(64);
+    let sha_b = sha.clone();
+    let sides = check(
+        Case::new("sha256_rr", Pass::Reviews)
+            .seed(NARROW_COMMIT_IDS)
+            .seed(&issue_and_pr_seed())
+            .setup(move |gh| {
+                let mut pr = pr_list_json(2, "2020-05-05T12:00:00Z");
+                pr["head"]["sha"] = json!(sha_b.as_str());
+                pr["base"]["sha"] = json!(sha_b.as_str());
+                gh.get_ok("/repos/org/repo/pulls", &json!([pr]));
+                let mut review = review_json(
+                    95001,
+                    (11, "alice"),
+                    "2020-05-05T10:00:00Z",
+                    "APPROVED",
+                    Some("Ship it"),
+                );
+                review["commit_id"] = json!(sha_b.as_str());
+                gh.get_ok("/repos/org/repo/pulls/2/reviews", &json!([review]));
+            }),
+    );
+    both(&sides, |s| {
+        assert_eq!(s.code(0), Some(0));
+        widened_block(&s.lines(0));
+        assert_eq!(
+            s.query("select id, commit_id from gha_reviews order by id"),
+            vec![vec!["95001".to_string(), sha.clone()]]
+        );
+        let con = s.db.conn();
+        let stored = cpg::stored_commit_ids(&con);
+        con.close();
+        assert!(
+            stored
+                .iter()
+                .any(|l| l.starts_with("gha_reviews.commit_id: 1 64 64")),
+            "{stored:#?}"
+        );
     });
 }

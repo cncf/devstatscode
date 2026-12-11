@@ -1828,6 +1828,10 @@ func main() {
 	dtStart := time.Now()
 	// Create artificial events
 	if !ctx.SkipGHAPI {
+		// SHA-256 git repositories have 64 character commit ids (see lib.WidenCommitIDColumns)
+		con := lib.PgConn(&ctx)
+		lib.WidenCommitIDColumns(con, &ctx)
+		lib.FatalOnError(con.Close())
 		if !ctx.SkipAPILicenses {
 			syncLicenses(&ctx)
 		}

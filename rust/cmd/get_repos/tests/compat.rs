@@ -135,11 +135,21 @@ fn flat(org_repo: &str) -> String {
 /// Build the upstream repository of `org_repo` under `<dir>/up/`, its bare
 /// clone under `<dir>/orig/` (taken after commit 4) and return the five SHAs
 /// (oldest first). `salt` (the repository name) goes into the first file so
-/// every repository has distinct SHAs.
-fn build_upstream(dir: &Path, org_repo: &str) -> Vec<String> {
+/// every repository has distinct SHAs. `sha256`: a repository with SHA-256
+/// object ids (64 character commit ids) instead of SHA-1 ones.
+fn build_upstream(dir: &Path, org_repo: &str, sha256: bool) -> Vec<String> {
     let up = dir.join("up").join(flat(org_repo));
     fs::create_dir_all(&up).unwrap();
-    git(&up, "2020-01-01T00:00:00Z", &[], &["init", "-q"]);
+    if sha256 {
+        git(
+            &up,
+            "2020-01-01T00:00:00Z",
+            &[],
+            &["init", "-q", "--object-format=sha256"],
+        );
+    } else {
+        git(&up, "2020-01-01T00:00:00Z", &[], &["init", "-q"]);
+    }
     // 1: a single file.
     fs::write(up.join("a.txt"), format!("a {org_repo}\n")).unwrap();
     git(&up, "2020-01-01T00:00:00Z", &[], &["add", "a.txt"]);
@@ -321,6 +331,8 @@ struct Case {
     remove_origin: bool,
     /// Extra repositories (`org/name`) built and cloned at commit 4.
     extra: Vec<&'static str>,
+    /// The main repository has SHA-256 object ids (the extra ones never).
+    sha256: bool,
     /// Put a fake `git` first on the PATH (its `clone` copies the bare
     /// origin of `org/repo` or, with `fake_git_fail`, fails).
     fake_git: bool,
@@ -370,6 +382,7 @@ impl Case {
             repo: Repo::Cloned(2),
             remove_origin: false,
             extra: Vec::new(),
+            sha256: false,
             fake_git: false,
             fake_git_fail: false,
             no_repos_dir: false,
@@ -448,6 +461,10 @@ impl Case {
     }
     fn extra(mut self, repos: &[&'static str]) -> Self {
         self.extra = repos.to_vec();
+        self
+    }
+    fn sha256(mut self) -> Self {
+        self.sha256 = true;
         self
     }
     fn fake_git(mut self, fail: bool) -> Self {
@@ -821,9 +838,9 @@ fn run_side(bin: &Path, case: &Case, suffix: &str) -> Option<Side> {
     }
 
     // Repositories.
-    let shas = build_upstream(dir.path(), "org/repo");
+    let shas = build_upstream(dir.path(), "org/repo", case.sha256);
     for r in &case.extra {
-        let s = build_upstream(dir.path(), r);
+        let s = build_upstream(dir.path(), r, false);
         clone_working(dir.path(), r, &s, 3);
     }
     if let Repo::Cloned(n) = case.repo {
@@ -861,7 +878,8 @@ fn run_side(bin: &Path, case: &Case, suffix: &str) -> Option<Side> {
             .replace("{home}", home.to_str().unwrap())
             .replace("{db2}", &db2_name)
             .replace("{db}", &db.name)
-            .replace("{zero}", ZERO_SHA);
+            .replace("{zero}", ZERO_SHA)
+            .replace("{zero64}", &"0".repeat(64));
         for (i, sha) in shas.iter().enumerate() {
             s = s.replace(&format!("{{sha{i}}}"), sha).replace(
                 &format!("{{nid{i}}}"),
@@ -6683,5 +6701,312 @@ fn exclude_orgs_all_excluded() {
     rs.expect_line(
         0,
         "<db>: skipped 1 repo(s) of excluded org(s) (GHA2DB_EXCLUDE_ORGS)",
+    );
+}
+
+// ------------------------------ SHA-256 repositories (64 character commit ids)
+
+/// `column: stored ids, shortest, longest` of every commit id column of the
+/// side's database that holds an id.
+fn stored_ids(rs: &Side) -> Vec<String> {
+    let con = rs.db.conn();
+    let stored = cpg::stored_commit_ids(&con);
+    con.close();
+    stored
+}
+
+/// A repository with SHA-256 object ids (production: kubevela/aws-auth-provider,
+/// 2026-12): every commit id has 64 characters. Everything `full_default` does
+/// (pull, backfill, orphan restore, files, LOC) gives the same counts and
+/// every id is stored in full.
+#[test]
+fn sha256_repository_full() {
+    let case = Case::new("sha256_repository_full")
+        .sha256()
+        .process_repos()
+        .mode("1")
+        .orphan(WIDE_RANGE)
+        .process_commits()
+        .debug();
+    let Some(rs) = both(&case) else {
+        return;
+    };
+    assert_eq!(rs.code(0), Some(0));
+    assert!(rs.shas.iter().all(|s| s.len() == 64), "{:?}", rs.shas);
+    rs.expect_line(0, "Successfully processed 1/1 repos");
+    rs.expect_line(
+        0,
+        &format!(
+            "<db>/org/repo PushEvent 1001: found 1 commits (before {}, head {})",
+            rs.shas[0], rs.shas[1]
+        ),
+    );
+    rs.expect_line(
+        0,
+        &format!(
+            "<db>/org/repo PushEvent 1002: found 2 commits (before {}, head {})",
+            rs.shas[1], rs.shas[3]
+        ),
+    );
+    rs.expect_line(
+        0,
+        "<db>/org/repo: successfully backfilled 3 commits and 2 commit roles for 2 events",
+    );
+    rs.expect_line(
+        0,
+        &format!(
+            "<db>/org/repo: main push {}: restoring 1 of 1 commits",
+            rs.shas[0]
+        ),
+    );
+    rs.expect_line(0, "<db>/org/repo: successfully restored 1 orphan commits");
+    rs.expect_line(0, "Database '<db>' processed took <dur>, new commits: 4");
+    rs.expect_line(
+        0,
+        "Got 3 (75.00%) new commit's files, 1 without files, 0 failed, all 4, took <dur>",
+    );
+    rs.expect_line(
+        0,
+        "Got 4 (100.00%) new commit's BOC stats, 0 without stats, 0 failed, all 4, took <dur>",
+    );
+    assert!(rs.stderr_lines(0).is_empty());
+    assert_eq!(rs.head(), Some(rs.shas[3].clone()));
+    let mut expected: Vec<String> = rs.shas[..4].to_vec();
+    expected.sort();
+    assert_eq!(rs.commit_shas(), expected);
+    assert_eq!(rs.files().len(), 4);
+    assert_eq!(rs.skipped(), vec![(rs.shas[0].clone(), "1".to_string())]);
+    let mut loc = vec![
+        strs(&[&rs.shas[0], "1", "0", "1"]),
+        strs(&[&rs.shas[1], "3", "0", "2"]),
+        strs(&[&rs.shas[2], "2", "2", "2"]),
+        strs(&[&rs.shas[3], "1", "0", "1"]),
+    ];
+    loc.sort();
+    assert_eq!(rs.loc(), loc);
+    // The restored push of the first commit: its artificial event id comes from the full id.
+    let nid = negative_artificial_id(&["PushEvent", "org/repo", &rs.shas[0]]).to_string();
+    assert_eq!(
+        rs.query(&format!(
+            "select head, befor, action from gha_payloads where event_id = {nid}"
+        )),
+        vec![strs(&[&rs.shas[0], "", "restored_orphan_commit"])]
+    );
+    // Trailer roles of commit 2.
+    assert_eq!(
+        rs.column("select distinct sha from gha_commits_roles"),
+        vec![rs.shas[1].clone()]
+    );
+    // Every column that got an id holds it in full.
+    assert_eq!(
+        stored_ids(&rs),
+        strs(&[
+            "gha_commits.sha: 4 64 64",
+            "gha_commits_files.sha: 4 64 64",
+            "gha_commits_roles.sha: 2 64 64",
+            "gha_events_commits_files.sha: 4 64 64",
+            "gha_payloads.befor: 2 64 64",
+            "gha_payloads.head: 3 64 64",
+            "gha_skip_commits.sha: 1 64 64",
+        ])
+    );
+}
+
+/// The orphan restore alone on a SHA-256 repository: the four commits of the
+/// branch become four restored pushes (64 character head / before / commit).
+#[test]
+fn sha256_repository_orphan_restore() {
+    let case = Case::new("sha256_repository_orphan")
+        .sha256()
+        .debug()
+        .orphan(WIDE_RANGE);
+    let Some(rs) = both(&case) else {
+        return;
+    };
+    assert_eq!(rs.code(0), Some(0));
+    assert!(rs.shas.iter().all(|s| s.len() == 64), "{:?}", rs.shas);
+    rs.expect_line(0, "<db>/org/repo: found 4 commits since <ts>");
+    rs.expect_line(
+        0,
+        "<db>/org/repo: main: 4 commits in 4 pushes landed since <ts>",
+    );
+    rs.expect_line(0, "<db>/org/repo: need to restore 4 orphan commits");
+    rs.expect_line(
+        0,
+        "Fetched commit metadata for <db>/org/repo: 4 SHAs, 4 records",
+    );
+    rs.expect_line(
+        0,
+        &format!(
+            "<db>/org/repo: main push {}: restoring 1 of 1 commits",
+            rs.shas[3]
+        ),
+    );
+    rs.expect_line(0, "<db>/org/repo: successfully restored 4 orphan commits");
+    rs.expect_no_prefix(0, "Warning: ");
+    assert!(rs.stderr_lines(0).is_empty());
+    let mut expected: Vec<String> = rs.shas[..4].to_vec();
+    expected.sort();
+    assert_eq!(rs.commit_shas(), expected);
+    let nids: Vec<String> = (0..4)
+        .map(|i| negative_artificial_id(&["PushEvent", "org/repo", &rs.shas[i]]).to_string())
+        .collect();
+    let mut ids = nids.clone();
+    ids.sort();
+    assert_eq!(
+        rs.column("select id::text from gha_events where id < 0 order by id"),
+        ids
+    );
+    assert_eq!(
+        rs.query(&format!(
+            "select size::text, ref, head, befor, action from gha_payloads where event_id = {}",
+            nids[1]
+        )),
+        vec![strs(&[
+            "1",
+            "refs/heads/main",
+            &rs.shas[1],
+            &rs.shas[0],
+            "restored_orphan_commit",
+        ])]
+    );
+    assert_eq!(
+        rs.column(&format!(
+            "select sha from gha_commits where event_id = {}",
+            nids[3]
+        )),
+        vec![rs.shas[3].clone()]
+    );
+    assert_eq!(
+        rs.column("select distinct sha from gha_commits_roles"),
+        vec![rs.shas[1].clone()]
+    );
+    assert_eq!(
+        stored_ids(&rs),
+        strs(&[
+            "gha_commits.sha: 4 64 64",
+            "gha_commits_roles.sha: 2 64 64",
+            "gha_payloads.befor: 5 64 64",
+            "gha_payloads.head: 6 64 64",
+        ])
+    );
+}
+
+/// Pushes of a SHA-256 repository the backfill cannot use: a new branch (the
+/// before id is 64 zeros), a head that is not in the clone, ids of another
+/// length. The same lines as for a SHA-1 repository (`mode1_weird_payloads`),
+/// and a 40 character id is never taken for a commit of this repository.
+#[test]
+fn sha256_repository_weird_payloads() {
+    let case = Case::new("sha256_repository_weird")
+        .sha256()
+        .mode("1")
+        .debug()
+        .also("insert into gha_events(id, type, actor_id, repo_id, created_at, org_id, dup_actor_login, dup_repo_name) values
+ (1003, 'PushEvent', 1, 100, '2020-01-04 02:00:00', 10, 'alice', 'org/repo'),
+ (1004, 'PushEvent', 1, 100, '2020-01-04 03:00:00', 10, 'alice', 'org/repo'),
+ (1005, 'PushEvent', 1, 100, '2020-01-04 04:00:00', 10, 'alice', 'org/repo'),
+ (1006, 'PushEvent', 1, 100, '2020-01-04 05:00:00', 10, 'alice', 'org/repo'),
+ (1007, 'PushEvent', 1, 100, '2020-01-04 06:00:00', 10, 'alice', 'org/repo');
+insert into gha_payloads(event_id, push_id, size, ref, head, befor, dup_actor_login, dup_repo_id, dup_repo_name, dup_type, dup_created_at) values
+ (1003, 3, 1, 'refs/heads/new', '{sha2}', '{zero64}', 'alice', 100, 'org/repo', 'PushEvent', '2020-01-04 02:00:00'),
+ (1004, 4, 1, 'refs/heads/main', 'ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff', '{sha1}', 'alice', 100, 'org/repo', 'PushEvent', '2020-01-04 03:00:00'),
+ (1005, 5, 1, 'refs/heads/main', 'ffffffffffffffffffffffffffffffffffffffffffffffffff', '{sha1}', 'alice', 100, 'org/repo', 'PushEvent', '2020-01-04 04:00:00'),
+ (1006, 6, 1, 'refs/heads/main', 'ffffffffffffffffffffffffffffffffffffffff', '{sha1}', 'alice', 100, 'org/repo', 'PushEvent', '2020-01-04 05:00:00'),
+ (1007, 7, 1, 'refs/heads/main', '{sha2}', '{zero}', 'alice', 100, 'org/repo', 'PushEvent', '2020-01-04 06:00:00');");
+    let Some(rs) = both(&case) else {
+        return;
+    };
+    assert_eq!(rs.code(0), Some(0));
+    let zero64 = "0".repeat(64);
+    rs.expect_line(
+        0,
+        &format!(
+            "Warning: strict mode: skipping PushEvent 1003 in <db>/org/repo: invalid/empty/zero before SHA \"{zero64}\""
+        ),
+    );
+    rs.expect_line(
+        0,
+        &format!(
+            "Warning: no commits found for <db>/org/repo PushEvent 1004 (before {}, head {})",
+            rs.shas[1],
+            "f".repeat(64)
+        ),
+    );
+    rs.expect_line(
+        0,
+        &format!(
+            "Warning: skipping PushEvent 1005 in <db>/org/repo: invalid/empty/zero head SHA \"{}\"",
+            "f".repeat(50)
+        ),
+    );
+    rs.expect_line(
+        0,
+        &format!(
+            "Warning: no commits found for <db>/org/repo PushEvent 1006 (before {}, head {})",
+            rs.shas[1],
+            "f".repeat(40)
+        ),
+    );
+    rs.expect_line(
+        0,
+        &format!(
+            "Warning: strict mode: skipping PushEvent 1007 in <db>/org/repo: invalid/empty/zero before SHA \"{ZERO_SHA}\""
+        ),
+    );
+    rs.expect_line(
+        0,
+        "<db>/org/repo: successfully backfilled 3 commits and 2 commit roles for 7 events",
+    );
+    let mut expected = vec![rs.shas[1].clone(), rs.shas[2].clone(), rs.shas[3].clone()];
+    expected.sort();
+    assert_eq!(rs.commit_shas(), expected);
+}
+
+/// One project with a SHA-256 repository next to a SHA-1 one (the usual case:
+/// one new repository of an old project): both are backfilled and restored,
+/// 40 and 64 character ids live in the same columns.
+#[test]
+fn sha256_repository_next_to_sha1() {
+    let case = Case::new("sha256_repository_mixed")
+        .sha256()
+        .extra(&["org/zeta"])
+        .also("insert into gha_repos(id, name, org_id, org_login) values (101, 'org/zeta', 10, 'org');
+insert into gha_events(id, type, actor_id, repo_id, created_at, org_id, dup_actor_login, dup_repo_name) values
+ (2001, 'IssuesEvent', 1, 101, '2020-01-04 01:00:00', 10, 'alice', 'org/zeta');")
+        .process_repos()
+        .mode("1")
+        .orphan(WIDE_RANGE)
+        .process_commits()
+        .debug()
+        .unordered();
+    let Some(rs) = both(&case) else {
+        return;
+    };
+    assert_eq!(rs.code(0), Some(0));
+    rs.expect_line(0, "Successfully processed 2/2 repos");
+    rs.expect_line(
+        0,
+        "<db>/org/repo: successfully backfilled 3 commits and 2 commit roles for 2 events",
+    );
+    rs.expect_line(0, "<db>/org/repo: successfully restored 1 orphan commits");
+    rs.expect_line(0, "<db>/org/zeta: successfully restored 4 orphan commits");
+    assert!(rs.stderr_lines(0).is_empty());
+    assert_eq!(
+        rs.query("select dup_repo_name, length(sha)::text, count(*)::text from gha_commits group by 1, 2 order by 1"),
+        vec![
+            strs(&["org/repo", "64", "4"]),
+            strs(&["org/zeta", "40", "4"]),
+        ]
+    );
+    assert_eq!(
+        rs.query(
+            "select length(sha)::text, count(*)::text from gha_commits_files group by 1 order by 1"
+        ),
+        vec![strs(&["40", "4"]), strs(&["64", "4"])]
+    );
+    assert_eq!(
+        rs.query("select length(sha)::text, count(*)::text from gha_commits where loc_added is not null group by 1 order by 1"),
+        vec![strs(&["40", "4"]), strs(&["64", "4"])]
     );
 }

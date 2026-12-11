@@ -1694,7 +1694,7 @@ one collation-dependent case is ignored on non-glibc PostgreSQL servers.
     * Not changed: rate limit and abuse handling, a plain 403, other 4xx in
       `apiPage` (`status N, skipping`), licenses and languages, GraphQL (stars,
       heartbeat), and `sync_issues` (it still uses `HandlePossibleError`).
-  * Go⇄Rust tests: `cmd/ghapi2db/tests/compat.rs` — 164 scenarios, each side on
+  * Go⇄Rust tests: `cmd/ghapi2db/tests/compat.rs` — 166 scenarios, each side on
     a scratch database (`full_structure.sql` + seeded events/repos/actors)
     against its own scripted fake GitHub REST + GraphQL server: skip-all;
     licenses (found / not found / already set / force / debug `Stringify`
@@ -2559,6 +2559,35 @@ one collation-dependent case is ignored on non-glibc PostgreSQL servers.
   `event id collision` line is left as it is, the megacheck `eventids`
   section reports post-epoch raw ids (a stale image still writing), band /
   type mismatches and banded-id collisions (a further GitHub change).
+* SHA-256 git repositories (2026-12-11, Go and Rust alike; found by the
+  megacheck: the syncs of `kubevela` and All CNCF failed from 2026-12-08 with
+  `pq: value too long for type character varying(40)`): a repository with
+  SHA-256 object ids has 64 character commit ids (the first one in the fleet:
+  `kubevela/aws-auth-provider`). The 16 commit id columns (`gha_payloads`
+  head / befor / commit, `gha_commits`, `gha_commits_roles`, `gha_pages`,
+  `gha_branches`, `gha_commits_files`, `gha_events_commits_files`,
+  `gha_skip_commits` sha, `gha_comments` commit_id / original_commit_id,
+  `gha_pull_requests` base_sha / head_sha / merge_commit_sha, `gha_reviews`
+  commit_id) were `varchar(40)`, and `get_repos` took only 40 hex characters
+  for a commit id, so it skipped such a repository (`cannot resolve
+  refs/remotes/origin/main`). Fix in both implementations: `structure`
+  creates the columns as `varchar(64)`; `gha2db` and `ghapi2db` widen them
+  when they start on a database created before (`WidenCommitIDColumns` in
+  `pg_conn.go`, `widen_commit_id_columns` in `pg/api.rs`): one catalog query
+  when there is nothing to do, otherwise one short transaction per table
+  (`lock_timeout` 15 s; only the catalog changes, no table or index is
+  rewritten) and the line `Widened commit id column(s) of '<table>' table to
+  varchar(64): <columns>`. A table that cannot be changed gives `Warning:
+  cannot widen commit id column(s) of '<table>' table to varchar(64)
+  (<columns>): <reason>`, the tool goes on and the next run tries again
+  (`devstats/util_sql/modify_data_14.sql` does the same by hand). `get_repos`
+  takes 40 or 64 hex characters. Tests: Go `TestWidenCommitIDColumns`
+  (`pg_test.go`) and `TestValidSHA`; Rust `widen_commit_id_columns`
+  (`tests/pg_db.rs`) and `valid_sha_of_both_lengths`; compat: three
+  `sha256_*` / `commit_id_columns_*` cases in `gha2db`, two in `ghapi2db`,
+  four `sha256_repository_*` in `get_repos` (a real `git init
+  --object-format=sha256` repository), one in `reconcile_dbs`, and the
+  column widths in `structure`.
 
 ### Rust-only bugs found after go-live (Go was correct)
 

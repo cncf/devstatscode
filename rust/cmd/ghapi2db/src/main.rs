@@ -32,7 +32,7 @@ use devstatscode::hash::hash_strings;
 use devstatscode::pg::api::{
     exec_sql_tx_with_err, exec_sql_with_err, insert_actor_tx as lib_insert_actor_tx, insert_ignore,
     n_value, n_values, query_sql_tx_with_err, query_sql_with_err, set_shared_affiliations_db,
-    trunc_to_bytes, with_shared_affiliations_db,
+    trunc_to_bytes, widen_commit_id_columns, with_shared_affiliations_db,
 };
 use devstatscode::pg::value::go_time_string;
 use devstatscode::pg::{pg_conn, pg_conn_db, PgConn, PgTx, SqlArg};
@@ -2335,6 +2335,10 @@ fn main() {
     let dt_start = Instant::now();
     // Create artificial events
     if !ctx.skip_ghapi {
+        // SHA-256 git repositories have 64 character commit ids (see widen_commit_id_columns)
+        let con = pg_conn(&ctx);
+        widen_commit_id_columns(&con, &ctx);
+        con.close();
         if !ctx.skip_api_licenses {
             sync_licenses(&mut ctx);
         }

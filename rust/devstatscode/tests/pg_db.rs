@@ -1482,6 +1482,297 @@ fn compact_table() {
     c.close();
 }
 
+/// Port of Go `TestWidenCommitIDColumns`: a database created with
+/// `varchar(40)` commit id columns gets them widened to hold the 64 character
+/// ids of SHA-256 git repositories — only the listed columns, without
+/// rewriting tables or indexes, never failing the caller.
+#[test]
+fn widen_commit_id_columns() {
+    let Some(db) = TestDb::fresh("widen_commit_ids") else {
+        return;
+    };
+    // The real structure with its indexes (no postprocess scripts)
+    let mut ctx = db.ctx.clone();
+    (ctx.table, ctx.index, ctx.tools) = (true, true, false);
+    devstatscode::structure::structure(&ctx);
+    let c = db.conn();
+    let exec = |sqls: &[&str]| {
+        for s in sqls {
+            exec_sql_with_err(&c, &ctx, s, &[]);
+        }
+    };
+    let columns: [(&str, &str); 16] = [
+        ("gha_branches", "sha"),
+        ("gha_comments", "commit_id"),
+        ("gha_comments", "original_commit_id"),
+        ("gha_commits", "sha"),
+        ("gha_commits_files", "sha"),
+        ("gha_commits_roles", "sha"),
+        ("gha_events_commits_files", "sha"),
+        ("gha_pages", "sha"),
+        ("gha_payloads", "befor"),
+        ("gha_payloads", "commit"),
+        ("gha_payloads", "head"),
+        ("gha_pull_requests", "base_sha"),
+        ("gha_pull_requests", "head_sha"),
+        ("gha_pull_requests", "merge_commit_sha"),
+        ("gha_reviews", "commit_id"),
+        ("gha_skip_commits", "sha"),
+    ];
+    // types - the type of every commit id column, "-" when the column is missing
+    let types = || -> BTreeMap<(String, String), String> {
+        let mut ret: BTreeMap<(String, String), String> = columns
+            .iter()
+            .map(|(t, col)| ((t.to_string(), col.to_string()), "-".to_string()))
+            .collect();
+        let mut rows = query_sql_with_err(
+            &c,
+            &ctx,
+            "select table_name, column_name, data_type || coalesce('(' || character_maximum_length || ')', '') \
+             from information_schema.columns where table_schema = 'public'",
+            &[],
+        );
+        let (mut table, mut column, mut ty) = (String::new(), String::new(), String::new());
+        while rows.next() {
+            pg_scan!(rows, table, column, ty).unwrap();
+            if let Some(v) = ret.get_mut(&(table.clone(), column.clone())) {
+                *v = ty.clone();
+            }
+        }
+        rows.err().unwrap();
+        rows.close().unwrap();
+        ret
+    };
+    // expect - every commit id column has the wide type, except the listed ones
+    let expect = |what: &str, except: &[((&str, &str), &str)]| {
+        for ((table, column), ty) in types() {
+            let want = except
+                .iter()
+                .find(|((t, col), _)| *t == table && *col == column)
+                .map(|(_, ty)| *ty)
+                .unwrap_or("character varying(64)");
+            assert_eq!(ty, want, "{what}: {table}.{column}");
+        }
+    };
+    // narrow_all - the columns as every database created before had them
+    let narrow_all = || {
+        for (table, column) in columns {
+            exec(&[&format!(
+                "alter table {table} alter column {column} type varchar(40)"
+            )]);
+        }
+    };
+    // storage - the files of every table and index: an unchanged one was not rewritten or rebuilt
+    let storage = || -> String {
+        let mut ret = String::new();
+        pg_scan!(
+            query_row_sql(
+                &c,
+                &ctx,
+                "select string_agg(c.relname || '=' || c.relfilenode, ',' order by c.relname) from pg_class c \
+                 join pg_namespace n on n.oid = c.relnamespace where n.nspname = 'public' and c.relkind in ('r', 'i')",
+                &[],
+            ),
+            ret
+        )
+        .unwrap();
+        ret
+    };
+    let count = |sql: &str, args: &[SqlArg]| -> i64 {
+        let mut n = 0i64;
+        pg_scan!(query_row_sql(&c, &ctx, sql, args), n).unwrap();
+        n
+    };
+    let sha1 = "a".repeat(40);
+    let sha256 = "b".repeat(64);
+    let insert_skip = "insert into gha_skip_commits(sha, dt, reason) values($1, '2026-12-08', 1)";
+    let widen = |what: &str, expected: usize| {
+        assert_eq!(
+            pg::widen_commit_id_columns_with_lock_timeout(&c, &ctx, "200ms"),
+            expected,
+            "{what}"
+        );
+    };
+
+    // A new database: structure creates the columns wide, nothing to do
+    expect("new structure", &[]);
+    assert_eq!(pg::widen_commit_id_columns(&c, &ctx), 0, "new structure");
+    exec_sql(&c, &ctx, insert_skip, &[SqlArg::from(sha256.as_str())])
+        .expect("new structure: a 64 character id must fit");
+    exec(&["delete from gha_skip_commits"]);
+
+    // A database created before: varchar(40), a 64 character id is refused (the production failure)
+    narrow_all();
+    let all40: Vec<((&str, &str), &str)> = columns
+        .iter()
+        .map(|tc| (*tc, "character varying(40)"))
+        .collect();
+    expect("old structure", &all40);
+    exec(&[
+        &format!("insert into gha_skip_commits(sha, dt, reason) values('{sha1}', '2026-12-08', 1)"),
+        &format!("insert into gha_branches(sha, event_id, dup_created_at) values('{sha1}', 1, '2026-12-08')"),
+        "insert into gha_commits_files(sha, path, size, dt) select md5(i::text) || left(md5(i::text), 8), 'f' || i, i, '2026-12-08' \
+         from generate_series(1, 2000) i",
+    ]);
+    let err = exec_sql(&c, &ctx, insert_skip, &[SqlArg::from(sha256.as_str())]).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("value too long for type character varying(40)"),
+        "old structure: {err}"
+    );
+    let before = storage();
+
+    // Another session holds a lock on one table: that table waits for the next run, the others are widened
+    let mut tx = c.begin().unwrap();
+    exec_sql_tx_with_err(
+        &mut tx,
+        &ctx,
+        "lock table gha_commits in access share mode",
+        &[],
+    );
+    widen("one table locked", 15);
+    expect(
+        "one table locked",
+        &[(("gha_commits", "sha"), "character varying(40)")],
+    );
+    tx.rollback().unwrap();
+    widen("lock released", 1);
+    expect("widened", &[]);
+    widen("nothing left", 0);
+
+    // Only the table definitions changed: no table and no index was rewritten, the rows are the same
+    assert_eq!(storage(), before, "tables or indexes were rewritten");
+    assert_eq!(
+        count(
+            "select (select count(*) from gha_skip_commits where sha = $1) + (select count(*) from gha_branches where sha = $1) + \
+             (select count(*) from gha_commits_files where length(sha) = 40)",
+            &[SqlArg::from(sha1.as_str())],
+        ),
+        2002
+    );
+    // 64 character ids fit now, in every column
+    exec(&[
+        &format!("insert into gha_skip_commits(sha, dt, reason) values('{sha256}', '2026-12-08', 1)"),
+        &format!("insert into gha_branches(sha, event_id, dup_created_at) values('{sha256}', 2, '2026-12-08')"),
+        &format!("insert into gha_commits_files(sha, path, size, dt) values('{sha256}', 'f', 1, '2026-12-08')"),
+        &format!("insert into gha_commits_roles(sha, event_id, role, dup_repo_id, dup_repo_name, dup_created_at) values('{sha256}', 2, 'Author', 1, 'o/r', '2026-12-08')"),
+        &format!("insert into gha_events_commits_files(sha, event_id, path, size, dt, dup_repo_id, dup_repo_name) values('{sha256}', 2, 'f', 1, '2026-12-08', 1, 'o/r')"),
+        &format!(
+            "insert into gha_pages(sha, event_id, action, title, dup_actor_id, dup_actor_login, dup_repo_id, dup_repo_name, dup_type, dup_created_at) \
+             values('{sha256}', 2, 'edited', 'Home', 1, 'a', 1, 'o/r', 'GollumEvent', '2026-12-08')"
+        ),
+        &format!(
+            "insert into gha_payloads(event_id, head, befor, commit, dup_actor_login, dup_repo_id, dup_repo_name, dup_type, dup_created_at) \
+             values(2, '{sha256}', '{sha256}', '{sha256}', 'a', 1, 'o/r', 'PushEvent', '2026-12-08')"
+        ),
+        &format!(
+            "insert into gha_commits(sha, event_id, author_name, message, is_distinct, dup_actor_id, dup_actor_login, dup_repo_id, dup_repo_name, dup_type, dup_created_at) \
+             values('{sha256}', 2, 'a', 'm', true, 1, 'a', 1, 'o/r', 'PushEvent', '2026-12-08')"
+        ),
+        &format!(
+            "insert into gha_comments(id, event_id, body, created_at, updated_at, user_id, commit_id, original_commit_id, dup_actor_id, dup_actor_login, dup_repo_id, dup_repo_name, dup_type, dup_created_at, dup_user_login) \
+             values(1, 2, 'b', '2026-12-08', '2026-12-08', 1, '{sha256}', '{sha256}', 1, 'a', 1, 'o/r', 'PullRequestReviewCommentEvent', '2026-12-08', 'a')"
+        ),
+        &format!(
+            "insert into gha_pull_requests(id, event_id, user_id, base_sha, head_sha, merge_commit_sha, number, state, title, created_at, updated_at, dup_actor_id, dup_actor_login, dup_repo_id, dup_repo_name, dup_type, dup_created_at, dup_user_login) \
+             values(1, 2, 1, '{sha256}', '{sha256}', '{sha256}', 1, 'open', 't', '2026-12-08', '2026-12-08', 1, 'a', 1, 'o/r', 'PullRequestEvent', '2026-12-08', 'a')"
+        ),
+        &format!(
+            "insert into gha_reviews(id, user_id, commit_id, submitted_at, author_association, state, event_id, dup_actor_id, dup_actor_login, dup_repo_id, dup_repo_name, dup_type, dup_created_at, dup_user_login) \
+             values(1, 1, '{sha256}', '2026-12-08', 'MEMBER', 'APPROVED', 2, 1, 'a', 1, 'o/r', 'PullRequestReviewEvent', '2026-12-08', 'a')"
+        ),
+    ]);
+    assert_eq!(
+        count(
+            "select (select count(*) from gha_skip_commits where sha = $1) + (select count(*) from gha_branches where sha = $1) + \
+             (select count(*) from gha_commits_files where sha = $1) + (select count(*) from gha_commits_roles where sha = $1) + \
+             (select count(*) from gha_events_commits_files where sha = $1) + (select count(*) from gha_pages where sha = $1) + \
+             (select count(*) from gha_payloads where head = $1 and befor = $1 and commit = $1) + \
+             (select count(*) from gha_commits where sha = $1) + \
+             (select count(*) from gha_comments where commit_id = $1 and original_commit_id = $1) + \
+             (select count(*) from gha_pull_requests where base_sha = $1 and head_sha = $1 and merge_commit_sha = $1) + \
+             (select count(*) from gha_reviews where commit_id = $1)",
+            &[SqlArg::from(sha256.as_str())],
+        ),
+        11
+    );
+
+    // Columns that are not varchar(n) with n < 64 are left alone: text, varchar without a limit, a wider varchar
+    exec(&[
+        "delete from gha_pages",
+        "delete from gha_payloads",
+        "alter table gha_skip_commits alter column sha type text",
+        "alter table gha_branches alter column sha type varchar",
+        "alter table gha_reviews alter column commit_id type varchar(100)",
+        "alter table gha_pages alter column sha type varchar(41)",
+    ]);
+    widen("other types", 1);
+    expect(
+        "other types",
+        &[
+            (("gha_skip_commits", "sha"), "text"),
+            (("gha_branches", "sha"), "character varying"),
+            (("gha_reviews", "commit_id"), "character varying(100)"),
+        ],
+    );
+
+    // A missing table and a missing column are no problem; a column of the same name in another table is not touched
+    exec(&[
+        "drop table gha_pages",
+        "alter table gha_payloads drop column commit",
+        "create table other_table(sha varchar(40), commit_id varchar(40))",
+        "alter table gha_payloads alter column head type varchar(40)",
+    ]);
+    widen("missing table and column", 1);
+    expect(
+        "missing table and column",
+        &[
+            (("gha_skip_commits", "sha"), "text"),
+            (("gha_branches", "sha"), "character varying"),
+            (("gha_reviews", "commit_id"), "character varying(100)"),
+            (("gha_pages", "sha"), "-"),
+            (("gha_payloads", "commit"), "-"),
+        ],
+    );
+    let mut other = String::new();
+    pg_scan!(
+        query_row_sql(
+            &c,
+            &ctx,
+            "select string_agg(character_maximum_length::text, ',') from information_schema.columns where table_name = 'other_table'",
+            &[],
+        ),
+        other
+    )
+    .unwrap();
+    assert_eq!(other, "40,40", "a table that is not listed was changed");
+
+    // A table that cannot be changed (a view uses the column) keeps its column, the caller goes on
+    exec(&[
+        "delete from gha_commits",
+        "delete from gha_reviews",
+        "alter table gha_commits alter column sha type varchar(40)",
+        "alter table gha_reviews alter column commit_id type varchar(40)",
+        "create view commits_view as select sha from gha_commits",
+    ]);
+    widen("a view uses the column", 1);
+    exec(&["drop view commits_view"]);
+    widen("the view is gone", 1);
+
+    // Many tools start at once on a database created before: every column is widened exactly once
+    exec(&["drop table other_table"]);
+    devstatscode::structure::structure(&ctx);
+    narrow_all();
+    let total: usize = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..8)
+            .map(|_| scope.spawn(|| pg::widen_commit_id_columns_with_lock_timeout(&c, &ctx, "30s")))
+            .collect();
+        workers.into_iter().map(|w| w.join().unwrap()).sum()
+    });
+    assert_eq!(total, columns.len(), "concurrent callers");
+    expect("concurrent callers", &[]);
+}
+
 /// Go `TestRepoNameAt`: the name a repository had at a given time comes from
 /// the native GH Archive events: the name of the first native event of the
 /// repository id at or after that time, else the current name. The cases

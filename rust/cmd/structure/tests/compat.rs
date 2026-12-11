@@ -358,6 +358,14 @@ fn creates_missing_database_with_full_structure() {
         count(&r.db, "select count(*) from gha_postprocess_scripts"),
         0
     );
+    // the 16 commit id columns take the ids of SHA-256 git repositories (64 characters)
+    let con = r.db.conn();
+    assert_eq!(cpg::not_wide_commit_ids(&con), Vec::<String>::new());
+    con.close();
+    assert_eq!(
+        count(&r.db, "select count(*) from information_schema.columns where table_schema = 'public' and data_type = 'character varying' and character_maximum_length = 64 and column_name in ('sha', 'head', 'befor', 'commit', 'commit_id', 'original_commit_id', 'base_sha', 'head_sha', 'merge_commit_sha')"),
+        16
+    );
 }
 
 #[test]

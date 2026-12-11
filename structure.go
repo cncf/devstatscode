@@ -321,8 +321,8 @@ func Structure(ctx *Ctx) {
 					"push_id bigint, "+
 					"size int, "+
 					"ref varchar(200), "+
-					"head varchar(40), "+
-					"befor varchar(40), "+
+					"head varchar(64), "+
+					"befor varchar(64), "+
 					"action varchar(40), "+
 					"issue_id bigint, "+
 					"pull_request_id bigint, "+
@@ -334,7 +334,7 @@ func Structure(ctx *Ctx) {
 					"forkee_id bigint, "+
 					"release_id bigint, "+
 					"member_id bigint, "+
-					"commit varchar(40), "+
+					"commit varchar(64), "+
 					// "dup_actor_id bigint not null, "+
 					"dup_actor_login varchar(120) not null, "+
 					"dup_repo_id bigint not null, "+
@@ -380,7 +380,7 @@ func Structure(ctx *Ctx) {
 			ctx,
 			CreateTable(
 				"gha_commits("+
-					"sha varchar(40) not null, "+
+					"sha varchar(64) not null, "+
 					"event_id bigint not null, "+
 					"author_name varchar(160) not null, "+
 					"message text not null, "+
@@ -444,7 +444,7 @@ func Structure(ctx *Ctx) {
 			ctx,
 			CreateTable(
 				"gha_commits_roles("+
-					"sha varchar(40) not null, "+
+					"sha varchar(64) not null, "+
 					"event_id bigint not null, "+
 					"role varchar(120) not null, "+
 					"actor_id bigint, "+
@@ -485,7 +485,7 @@ func Structure(ctx *Ctx) {
 			ctx,
 			CreateTable(
 				"gha_pages("+
-					"sha varchar(40) not null, "+
+					"sha varchar(64) not null, "+
 					"event_id bigint not null, "+
 					"action varchar(40) not null, "+
 					"title varchar(300) not null, "+
@@ -528,8 +528,8 @@ func Structure(ctx *Ctx) {
 					"created_at {{ts}} not null, "+
 					"updated_at {{ts}} not null, "+
 					"user_id bigint not null, "+
-					"commit_id varchar(40), "+
-					"original_commit_id varchar(40), "+
+					"commit_id varchar(64), "+
+					"original_commit_id varchar(64), "+
 					// "diff_hunk text, "+
 					"position int, "+
 					"original_position int, "+
@@ -951,8 +951,8 @@ func Structure(ctx *Ctx) {
 					"id bigint not null, "+
 					"event_id bigint not null, "+
 					"user_id bigint not null, "+
-					"base_sha varchar(40) not null, "+
-					"head_sha varchar(40) not null, "+
+					"base_sha varchar(64) not null, "+
+					"head_sha varchar(64) not null, "+
 					"merged_by_id bigint, "+
 					"assignee_id bigint, "+
 					"milestone_id bigint, "+
@@ -965,7 +965,7 @@ func Structure(ctx *Ctx) {
 					"updated_at {{ts}} not null, "+
 					"closed_at {{ts}}, "+
 					"merged_at {{ts}}, "+
-					"merge_commit_sha varchar(40), "+
+					"merge_commit_sha varchar(64), "+
 					"merged boolean, "+
 					"mergeable boolean, "+
 					"rebaseable boolean, "+
@@ -1060,7 +1060,7 @@ func Structure(ctx *Ctx) {
 			ctx,
 			CreateTable(
 				"gha_branches("+
-					"sha varchar(40) not null, "+
+					"sha varchar(64) not null, "+
 					"event_id bigint not null, "+
 					"user_id bigint, "+
 					"repo_id bigint, "+
@@ -1155,7 +1155,7 @@ func Structure(ctx *Ctx) {
 				"gha_reviews("+
 					"id bigint not null, "+
 					"user_id bigint not null, "+
-					"commit_id varchar(40) not null, "+
+					"commit_id varchar(64) not null, "+
 					"submitted_at {{ts}} not null, "+
 					"author_association text not null, "+
 					"state text not null, "+
@@ -1224,7 +1224,7 @@ func Structure(ctx *Ctx) {
 			ctx,
 			CreateTable(
 				"gha_commits_files("+
-					"sha varchar(40) not null, "+
+					"sha varchar(64) not null, "+
 					"path text not null, "+
 					"size bigint not null, "+
 					"dt {{ts}} not null, "+
@@ -1239,7 +1239,7 @@ func Structure(ctx *Ctx) {
 			ctx,
 			CreateTable(
 				"gha_events_commits_files("+
-					"sha varchar(40) not null, "+
+					"sha varchar(64) not null, "+
 					"event_id bigint not null, "+
 					"path text not null, "+
 					"size bigint not null, "+
@@ -1260,7 +1260,7 @@ func Structure(ctx *Ctx) {
 			ctx,
 			CreateTable(
 				"gha_skip_commits("+
-					"sha varchar(40) not null, "+
+					"sha varchar(64) not null, "+
 					"dt {{ts}} not null, "+
 					"reason int, "+
 					"primary key(sha, reason)"+

@@ -35,7 +35,7 @@ use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 use devstats_compat::gharchive::{gzip, gzip_lines, Archive, FakeGHArchive, Slow, SlowArchive};
-use devstats_compat::pg::{self as cpg, TestDb};
+use devstats_compat::pg::{self as cpg, TestDb, NARROW_COMMIT_IDS, WIDENED_COMMIT_IDS};
 use devstats_compat::{fixture, go_binary, is_go_duration, run, rust_binary, Invocation, Outcome};
 use devstatscode::hash::hash_strings;
 use regex::Regex;
@@ -4199,4 +4199,220 @@ fn opendigger_time_limits() {
         );
         assert!(took >= Duration::from_secs(124), "{took:?}");
     }
+}
+
+// ---------------------------------------------------------------------------
+// SHA-256 git repositories: 64 character commit ids
+// ---------------------------------------------------------------------------
+
+static SHA1_ID: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b[0-9a-f]{40}\b").unwrap());
+
+/// The events as a SHA-256 git repository sends them: every 40 hex character
+/// commit id becomes a 64 character one.
+fn sha256_lines(lines: Vec<String>) -> Vec<String> {
+    lines
+        .into_iter()
+        .map(|l| {
+            SHA1_ID
+                .replace_all(&l, |c: &regex::Captures| {
+                    format!("{}{}", &c[0], &c[0][..24])
+                })
+                .into_owned()
+        })
+        .collect()
+}
+
+/// `table.column=type` of the commit id columns that are not `varchar(64)`.
+fn not_wide_commit_ids(s: &Side) -> Vec<String> {
+    let con = s.db.conn();
+    let v = cpg::not_wide_commit_ids(&con);
+    con.close();
+    v
+}
+
+/// `column: stored ids, shortest, longest` of the commit id columns that hold ids.
+fn stored_commit_ids(s: &Side) -> Vec<String> {
+    let con = s.db.conn();
+    let v = cpg::stored_commit_ids(&con);
+    con.close();
+    v
+}
+
+#[test]
+fn sha256_commit_ids_widen_a_database_created_before() {
+    // Production, 2026-12-08: a repository with SHA-256 object ids sent 64 character commit ids
+    // and every insert failed with "value too long for type character varying(40)". A database
+    // with the old columns is widened before the first hour is written; three hours (2015 with
+    // commits and pull requests, 2020 with commit trailers, 2025 with reviews) fill every commit
+    // id column gha2db writes with 64 character ids.
+    let s = check(
+        Case::new("sha256old")
+            .seed(NARROW_COMMIT_IDS)
+            .seed(ROLES_SEED)
+            .hour(
+                H2015,
+                vec![Archive::lines(&sha256_lines(fixture_lines(H2015)))],
+            )
+            .hour(
+                H2020,
+                vec![Archive::lines(&sha256_lines(fixture_lines(H2020)))],
+            )
+            .hour(
+                H2025,
+                vec![Archive::lines(&sha256_lines(fixture_lines(H2025)))],
+            )
+            .args(&["2015-01-01", "15", "2015-01-01", "15"])
+            .args(&["2020-05-01", "10", "2020-05-01", "10"])
+            .args(&["2025-11-20", "12", "2025-11-20", "12"]),
+    );
+    both(&s, |s| {
+        for run in 0..3 {
+            assert_eq!(s.code(run), Some(0), "run #{run}");
+            assert!(s.errors(run).is_empty(), "run #{run}");
+        }
+        // the first run widens every table once, before any hour is read
+        let lines = s.lines(0);
+        let first = lines
+            .iter()
+            .position(|l| l == WIDENED_COMMIT_IDS[0])
+            .unwrap_or_else(|| panic!("no widening line in {lines:#?}"));
+        assert_eq!(
+            lines[first..first + WIDENED_COMMIT_IDS.len()],
+            WIDENED_COMMIT_IDS.map(String::from),
+            "{lines:#?}"
+        );
+        assert!(lines[..first]
+            .iter()
+            .any(|l| l.starts_with("gha2db.go: Running ")));
+        assert!(!lines[..first]
+            .iter()
+            .any(|l| l.contains("2015-01-01-15.json.gz")));
+        assert_eq!(s.count_prefix(0, "Widened commit id column(s)"), 11);
+        assert_eq!(s.count_prefix(0, "Warning: cannot"), 0);
+        // nothing is left to do for the next runs
+        for run in 1..3 {
+            assert_eq!(s.count_prefix(run, "Widened commit id column(s)"), 0);
+            assert_eq!(s.count_prefix(run, "Warning: cannot"), 0);
+        }
+        assert_eq!(not_wide_commit_ids(s), Vec::<String>::new());
+        s.expect_line(
+            0,
+            "Parsed: <archive>/2015-01-01-15.json.gz: 145 JSONs, found 145 matching, events 145",
+        );
+        s.expect_line(
+            2,
+            "Parsed: <archive>/2025-11-20-12.json.gz: 191 JSONs, found 191 matching, events 191",
+        );
+        // every commit id is stored in full: 64 characters, in every column gha2db writes
+        // (gha_payloads.commit is only filled by the pre-2015 event format)
+        let stored = stored_commit_ids(s);
+        let columns: Vec<&str> = stored
+            .iter()
+            .map(|l| l.split(": ").next().unwrap())
+            .collect();
+        assert_eq!(
+            columns,
+            vec![
+                "gha_branches.sha",
+                "gha_comments.commit_id",
+                "gha_comments.original_commit_id",
+                "gha_commits.sha",
+                "gha_commits_roles.sha",
+                "gha_pages.sha",
+                "gha_payloads.befor",
+                "gha_payloads.head",
+                "gha_pull_requests.base_sha",
+                "gha_pull_requests.head_sha",
+                "gha_pull_requests.merge_commit_sha",
+                "gha_reviews.commit_id",
+            ],
+            "{stored:#?}"
+        );
+        for l in &stored {
+            assert!(l.ends_with(" 64 64"), "{stored:#?}");
+        }
+    });
+}
+
+#[test]
+fn sha256_commit_ids_from_opendigger() {
+    // The production case: GH Archive has the hour without the repository's events, OpenDigger
+    // has them with their 64 character commit ids; the database has the old columns.
+    let lines = sha256_lines(od_lines());
+    let s = check(
+        Case::new("sha256od")
+            .seed(NARROW_COMMIT_IDS)
+            .hour(OD_H, vec![Archive::lines(&lines[..3])])
+            .od_hour(OD_H, vec![Archive::lines(&lines)])
+            .args(&[OD_DAY, "12", OD_DAY, "12"])
+            .args(&[OD_DAY, "12", OD_DAY, "12"]),
+    );
+    both(&s, |s| {
+        assert_eq!(s.code(0), Some(0));
+        assert_eq!(s.code(1), Some(0));
+        assert!(s.errors(0).is_empty() && s.errors(1).is_empty());
+        let lines0 = s.lines(0);
+        let pos = |prefix: &str| {
+            lines0
+                .iter()
+                .position(|l| l.starts_with(prefix))
+                .unwrap_or_else(|| panic!("no {prefix:?} line in {lines0:#?}"))
+        };
+        assert_eq!(s.count_prefix(0, "Widened commit id column(s)"), 11);
+        assert!(pos("Widened commit id column(s) of 'gha_skip_commits'") < pos("Parsed: "));
+        assert!(pos("Parsed: ") < pos("OpenDigger: 1 hour(s) to check"));
+        s.expect_od(
+            0,
+            "OpenDigger parsed: <opendigger>/2026-12-03-12.json.gz: 191 JSONs, found 191 matching, events 188, already restored 0, too old 0",
+        );
+        assert_eq!(s.count("select count(*) from gha_events"), 191);
+        assert_eq!(s.count_prefix(1, "Widened commit id column(s)"), 0);
+        assert_eq!(not_wide_commit_ids(s), Vec::<String>::new());
+        let stored = stored_commit_ids(s);
+        assert!(stored.len() >= 8, "{stored:#?}");
+        for l in &stored {
+            assert!(l.ends_with(" 64 64"), "{stored:#?}");
+        }
+        assert_eq!(od_marks(s), vec!["2026-12-03 11", "2026-12-03 12"]);
+    });
+}
+
+#[test]
+fn commit_id_columns_only_narrow_ones_are_widened() {
+    // Only two columns of two tables are narrow, one of them is varchar(50); a text column and a
+    // wider varchar stay as they are. SHA-1 repositories work as before.
+    let s = check(
+        Case::new("sha256part")
+            .seed("alter table gha_payloads alter column head type varchar(40)")
+            .seed("alter table gha_reviews alter column commit_id type varchar(50)")
+            .seed("alter table gha_commits alter column sha type text")
+            .seed("alter table gha_branches alter column sha type varchar(200)")
+            .fixture(H2015)
+            .args(&["2015-01-01", "15", "2015-01-01", "15"]),
+    );
+    both(&s, |s| {
+        assert_eq!(s.code(0), Some(0));
+        assert_eq!(s.count_prefix(0, "Widened commit id column(s)"), 2);
+        s.expect_line(
+            0,
+            "Widened commit id column(s) of 'gha_payloads' table to varchar(64): head",
+        );
+        s.expect_line(
+            0,
+            "Widened commit id column(s) of 'gha_reviews' table to varchar(64): commit_id",
+        );
+        assert_eq!(
+            not_wide_commit_ids(s),
+            vec![
+                "gha_branches.sha=character varying(200)".to_string(),
+                "gha_commits.sha=text".to_string()
+            ]
+        );
+        assert_eq!(s.count("select count(*) from gha_events"), 145);
+        let stored = stored_commit_ids(s);
+        assert!(!stored.is_empty());
+        for l in &stored {
+            assert!(l.ends_with(" 40 40"), "{stored:#?}");
+        }
+    });
 }

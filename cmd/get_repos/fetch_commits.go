@@ -74,7 +74,7 @@ var (
 	// LegacyUnsafeBackfill controls how aggressively we backfill commits for PushEvents.
 	//
 	// When false (default): ONLY backfill events that are "100% deterministic" from payload:
-	//   - head and before must both be present and be valid non-zero 40-hex SHAs.
+	//   - head and before must both be present and be valid non-zero SHAs (40 or 64 hex chars).
 	//   - no guessing for before==0/empty/null
 	//   - no fallback to inserting head-only on git range errors
 	//
@@ -97,7 +97,7 @@ func newActorCache() *actorCache {
 	return &actorCache{m: make(map[[2]string]actorCacheEntry)}
 }
 
-// isZeroSHA returns true for empty strings and all-zero 40-hex-like SHAs.
+// isZeroSHA returns true for empty strings and all-zero SHAs (of any length).
 func isZeroSHA(sha string) bool {
 	sha = strings.TrimSpace(sha)
 	if sha == "" {
@@ -115,9 +115,10 @@ func normalizeSHA(sha string) string {
 	return strings.ToLower(strings.TrimSpace(sha))
 }
 
-// isValidHexSHA40 returns true iff sha is exactly 40 hex chars (case-insensitive).
-func isValidHexSHA40(sha string) bool {
-	if len(sha) != 40 {
+// isValidHexSHA returns true iff sha is a full commit id: exactly 40 hex chars (SHA-1 repository) or
+// exactly 64 (SHA-256 repository), case-insensitive.
+func isValidHexSHA(sha string) bool {
+	if len(sha) != 40 && len(sha) != lib.CommitIDLength {
 		return false
 	}
 	for _, c := range sha {
@@ -129,10 +130,10 @@ func isValidHexSHA40(sha string) bool {
 	return true
 }
 
-// isValidNonZeroSHA40 returns true iff sha is a 40-hex SHA and not all-zero.
-func isValidNonZeroSHA40(sha string) bool {
+// isValidNonZeroSHA returns true iff sha is a full commit id (isValidHexSHA) and not all-zero.
+func isValidNonZeroSHA(sha string) bool {
 	sha = strings.TrimSpace(sha)
-	return isValidHexSHA40(sha) && !isZeroSHA(sha)
+	return isValidHexSHA(sha) && !isZeroSHA(sha)
 }
 
 // gitIsAncestor checks if "ancestor" is an ancestor (or equal) of "commit" in the given repo.
@@ -151,7 +152,7 @@ func gitIsAncestor(ctx *lib.Ctx, repoPath, ancestor, commit string) (bool, error
 	if idx := strings.IndexAny(mb, "\n\t "); idx >= 0 {
 		mb = mb[:idx]
 	}
-	if !isValidNonZeroSHA40(mb) {
+	if !isValidNonZeroSHA(mb) {
 		return false, fmt.Errorf("git merge-base returned unexpected output %q", out)
 	}
 	return mb == ancestor, nil
@@ -355,8 +356,8 @@ func backfillRepo(ctx *lib.Ctx, con *sql.DB, db, repo string, maybeHide func(str
 		head := normalizeSHA(ev.Head)
 		before := normalizeSHA(ev.Before)
 
-		// Always require a sane HEAD; otherwise we can't safely insert into gha_commits.sha (varchar(40)).
-		if !isValidNonZeroSHA40(head) {
+		// Always require a sane HEAD; otherwise we can't safely insert into gha_commits.sha (varchar(64)).
+		if !isValidNonZeroSHA(head) {
 			if ctx.Debug > 0 {
 				lib.Printf("Warning: skipping PushEvent %d in %s/%s: invalid/empty/zero head SHA %q\n", ev.EventID, db, repo, ev.Head)
 			}
@@ -371,7 +372,7 @@ func backfillRepo(ctx *lib.Ctx, con *sql.DB, db, repo string, maybeHide func(str
 		if !LegacyUnsafeBackfill {
 			// STRICT mode ("100% sure"):
 			// only process events where BOTH BEFORE and HEAD are valid non-zero SHAs.
-			if !isValidNonZeroSHA40(before) {
+			if !isValidNonZeroSHA(before) {
 				if ctx.Debug > 0 {
 					lib.Printf("Warning: strict mode: skipping PushEvent %d in %s/%s: invalid/empty/zero before SHA %q\n", ev.EventID, db, repo, ev.Before)
 				}
@@ -432,7 +433,7 @@ func backfillRepo(ctx *lib.Ctx, con *sql.DB, db, repo string, maybeHide func(str
 			// Legacy/best-effort mode (compatible with previous behavior).
 			// BEFORE=0/empty is ambiguous. Historically we used payload.size to limit the scan.
 			maxNeeded := 0
-			if before == "" || isZeroSHA(before) || !isValidHexSHA40(before) {
+			if before == "" || isZeroSHA(before) || !isValidHexSHA(before) {
 				// Treat missing/zero/invalid BEFORE as 000..0 sentinel for the git range script.
 				before = zeroSHA40
 
@@ -479,7 +480,7 @@ func backfillRepo(ctx *lib.Ctx, con *sql.DB, db, repo string, maybeHide func(str
 					)
 				}
 				// Legacy fallback: at least head commit.
-				if gerr != nil || (len(shas) == 0 && isValidNonZeroSHA40(head)) {
+				if gerr != nil || (len(shas) == 0 && isValidNonZeroSHA(head)) {
 					shas = []string{head}
 				}
 			}
@@ -498,7 +499,7 @@ func backfillRepo(ctx *lib.Ctx, con *sql.DB, db, repo string, maybeHide func(str
 		eventShas[ev.EventID] = shas
 		for _, s := range shas {
 			s = normalizeSHA(s)
-			if !isValidNonZeroSHA40(s) {
+			if !isValidNonZeroSHA(s) {
 				if ctx.Debug > 0 {
 					lib.Printf("Warning: skipping invalid/empty/zero SHA for %s/%s PushEvent %d: %q\n", db, repo, ev.EventID, s)
 				}
@@ -574,8 +575,8 @@ insert into gha_commits(
   author_email, committer_name, committer_email, origin
 )
 select
-  $1::varchar(40),$2,$3,$4,
-  not exists(select 1 from gha_commits c2 where c2.sha = $1::varchar(40) limit 1),
+  $1::varchar(64),$2,$3,$4,
+  not exists(select 1 from gha_commits c2 where c2.sha = $1::varchar(64) limit 1),
   $5,$6,$7,$8,$9,$10,
   $11,$12,$13,$14,
   $15,$16,$17,1
@@ -665,7 +666,7 @@ where s.sha = i.sha and s.reason in (1,2)
 
 		for _, sha := range shas {
 			sha = normalizeSHA(sha)
-			if !isValidNonZeroSHA40(sha) {
+			if !isValidNonZeroSHA(sha) {
 				if ctx.Debug > 0 {
 					lib.Printf("Warning: skipping empty/zero SHA for %s/%s PushEvent %d\n", db, repo, ev.EventID)
 				}
@@ -2205,7 +2206,7 @@ func gitListCommits(ctx *lib.Ctx, repoPath, ref string, since, until time.Time) 
 	dates := make(map[string]time.Time)
 	for _, line := range strings.Split(out, "\n") {
 		fields := strings.Fields(strings.TrimSpace(line))
-		if len(fields) == 0 || !isValidNonZeroSHA40(fields[0]) {
+		if len(fields) == 0 || !isValidNonZeroSHA(fields[0]) {
 			continue
 		}
 		shas = append(shas, fields[0])
@@ -2278,7 +2279,7 @@ func gitLandedCommits(ctx *lib.Ctx, repoPath string, branch orphanBranch, since,
 		return nil, err
 	}
 	tip := normalizeSHA(strings.TrimSpace(out))
-	if !isValidNonZeroSHA40(tip) {
+	if !isValidNonZeroSHA(tip) {
 		return nil, fmt.Errorf("cannot resolve %s: %q", branch.ref, strings.TrimSpace(out))
 	}
 
@@ -2291,7 +2292,7 @@ func gitLandedCommits(ctx *lib.Ctx, repoPath string, branch orphanBranch, since,
 		return nil, err
 	}
 	tip = normalizeSHA(strings.TrimSpace(out))
-	if !isValidNonZeroSHA40(tip) {
+	if !isValidNonZeroSHA(tip) {
 		// every first-parent commit of the branch is newer than the horizon
 		return nil, nil
 	}
@@ -2306,7 +2307,7 @@ func gitLandedCommits(ctx *lib.Ctx, repoPath string, branch orphanBranch, since,
 	}
 	boundary := normalizeSHA(strings.TrimSpace(out))
 	rangeSpec := tip
-	if isValidNonZeroSHA40(boundary) {
+	if isValidNonZeroSHA(boundary) {
 		if boundary == tip {
 			return nil, nil
 		}
@@ -2325,7 +2326,7 @@ func gitLandedCommits(ctx *lib.Ctx, repoPath string, branch orphanBranch, since,
 	commits := make(map[string]landed)
 	for _, line := range strings.Split(out, "\n") {
 		fields := strings.Fields(strings.TrimSpace(line))
-		if len(fields) < 2 || !isValidNonZeroSHA40(fields[0]) {
+		if len(fields) < 2 || !isValidNonZeroSHA(fields[0]) {
 			continue
 		}
 		ts, terr := strconv.ParseInt(fields[len(fields)-1], 10, 64)
@@ -2334,7 +2335,7 @@ func gitLandedCommits(ctx *lib.Ctx, repoPath string, branch orphanBranch, since,
 		}
 		parents := make([]string, 0, len(fields)-2)
 		for _, p := range fields[1 : len(fields)-1] {
-			if isValidNonZeroSHA40(p) {
+			if isValidNonZeroSHA(p) {
 				parents = append(parents, normalizeSHA(p))
 			}
 		}

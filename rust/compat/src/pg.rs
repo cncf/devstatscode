@@ -604,3 +604,86 @@ pub fn pg_dump_schema(ctx: &Ctx) -> Option<String> {
             .join("\n"),
     )
 }
+
+/// The commit id columns as every database created before 2026-12 has them:
+/// `varchar(40)` (the fixture schema `structure/full_structure.sql` has the
+/// widths `structure` creates now, `varchar(64)`). Run it after the schema to
+/// get such a database.
+pub const NARROW_COMMIT_IDS: &str = "
+alter table gha_branches alter column sha type varchar(40);
+alter table gha_comments alter column commit_id type varchar(40), alter column original_commit_id type varchar(40);
+alter table gha_commits alter column sha type varchar(40);
+alter table gha_commits_files alter column sha type varchar(40);
+alter table gha_commits_roles alter column sha type varchar(40);
+alter table gha_events_commits_files alter column sha type varchar(40);
+alter table gha_pages alter column sha type varchar(40);
+alter table gha_payloads alter column head type varchar(40), alter column befor type varchar(40), alter column commit type varchar(40);
+alter table gha_pull_requests alter column base_sha type varchar(40), alter column head_sha type varchar(40), alter column merge_commit_sha type varchar(40);
+alter table gha_reviews alter column commit_id type varchar(40);
+alter table gha_skip_commits alter column sha type varchar(40);
+";
+
+/// What a tool prints when it widens every commit id column of such a
+/// database (`WidenCommitIDColumns`).
+pub const WIDENED_COMMIT_IDS: [&str; 11] = [
+    "Widened commit id column(s) of 'gha_branches' table to varchar(64): sha",
+    "Widened commit id column(s) of 'gha_comments' table to varchar(64): commit_id, original_commit_id",
+    "Widened commit id column(s) of 'gha_commits' table to varchar(64): sha",
+    "Widened commit id column(s) of 'gha_commits_files' table to varchar(64): sha",
+    "Widened commit id column(s) of 'gha_commits_roles' table to varchar(64): sha",
+    "Widened commit id column(s) of 'gha_events_commits_files' table to varchar(64): sha",
+    "Widened commit id column(s) of 'gha_pages' table to varchar(64): sha",
+    "Widened commit id column(s) of 'gha_payloads' table to varchar(64): befor, commit, head",
+    "Widened commit id column(s) of 'gha_pull_requests' table to varchar(64): base_sha, head_sha, merge_commit_sha",
+    "Widened commit id column(s) of 'gha_reviews' table to varchar(64): commit_id",
+    "Widened commit id column(s) of 'gha_skip_commits' table to varchar(64): sha",
+];
+
+/// `table.column=type` of the commit id columns that are not `varchar(64)`
+/// (sorted here: the order of the database depends on its collation).
+pub fn not_wide_commit_ids(con: &PgConn) -> Vec<String> {
+    let mut lines = snapshot(
+        con,
+        "select table_name || '.' || column_name || '=' || data_type || coalesce('(' || character_maximum_length || ')', '') \
+         from information_schema.columns where table_schema = 'public' and (table_name, column_name) in ( \
+         ('gha_branches', 'sha'), ('gha_comments', 'commit_id'), ('gha_comments', 'original_commit_id'), ('gha_commits', 'sha'), \
+         ('gha_commits_files', 'sha'), ('gha_commits_roles', 'sha'), ('gha_events_commits_files', 'sha'), ('gha_pages', 'sha'), \
+         ('gha_payloads', 'befor'), ('gha_payloads', 'commit'), ('gha_payloads', 'head'), ('gha_pull_requests', 'base_sha'), \
+         ('gha_pull_requests', 'head_sha'), ('gha_pull_requests', 'merge_commit_sha'), ('gha_reviews', 'commit_id'), \
+         ('gha_skip_commits', 'sha')) and not (data_type = 'character varying' and character_maximum_length = 64) order by 1",
+        &[],
+    )
+    .column(0);
+    lines.sort();
+    lines
+}
+
+/// `column: stored ids, shortest, longest` of every commit id column that
+/// holds at least one id (sorted here, see `not_wide_commit_ids`).
+pub fn stored_commit_ids(con: &PgConn) -> Vec<String> {
+    let mut lines = snapshot(
+        con,
+        "select c || ': ' || count(*) || ' ' || min(length(v)) || ' ' || max(length(v)) from ( \
+         select 'gha_payloads.head' as c, head as v from gha_payloads \
+         union all select 'gha_payloads.befor', befor from gha_payloads \
+         union all select 'gha_payloads.commit', commit from gha_payloads \
+         union all select 'gha_commits.sha', sha from gha_commits \
+         union all select 'gha_commits_roles.sha', sha from gha_commits_roles \
+         union all select 'gha_commits_files.sha', sha from gha_commits_files \
+         union all select 'gha_events_commits_files.sha', sha from gha_events_commits_files \
+         union all select 'gha_skip_commits.sha', sha from gha_skip_commits \
+         union all select 'gha_pages.sha', sha from gha_pages \
+         union all select 'gha_comments.commit_id', commit_id from gha_comments \
+         union all select 'gha_comments.original_commit_id', original_commit_id from gha_comments \
+         union all select 'gha_pull_requests.base_sha', base_sha from gha_pull_requests \
+         union all select 'gha_pull_requests.head_sha', head_sha from gha_pull_requests \
+         union all select 'gha_pull_requests.merge_commit_sha', merge_commit_sha from gha_pull_requests \
+         union all select 'gha_branches.sha', sha from gha_branches \
+         union all select 'gha_reviews.commit_id', commit_id from gha_reviews \
+         ) x where v is not null and v <> '' group by c order by c",
+        &[],
+    )
+    .column(0);
+    lines.sort();
+    lines
+}
