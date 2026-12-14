@@ -510,6 +510,19 @@ pub fn api_retry_wait(ctx: &Ctx, try_: i64) {
 /// ([`api_retry_wait`], [`api_retry_allowed`]), and what such errors make it
 /// give up is remembered ([`api_failed`]).
 pub fn api_page(ctx: &Ctx, info: &str, call: &mut dyn FnMut() -> PageResult) -> bool {
+    api_page_stop(ctx, info, call, None)
+}
+
+/// Go `apiPageStop`: [`api_page`] that asks `stop` (when given) about every HTTP 5xx or 401
+/// answer before it is handled: when `stop` returns true the call is not tried again and not
+/// remembered as failed, false is returned at once and the caller goes on in its own way (the
+/// repository events feed asks for the same events in smaller pages).
+pub fn api_page_stop(
+    ctx: &Ctx,
+    info: &str,
+    call: &mut dyn FnMut() -> PageResult,
+    mut stop: Option<&mut dyn FnMut(&Response) -> bool>,
+) -> bool {
     let mut failed = 0;
     for try_ in 1..=ctx.max_ghapi_retry {
         let (resp, more, err) = call();
@@ -573,6 +586,11 @@ pub fn api_page(ctx: &Ctx, info: &str, call: &mut dyn FnMut() -> PageResult) -> 
             continue;
         }
         if resp.is_some() && (status >= 500 || status == 401) {
+            if let (Some(stop), Some(resp)) = (stop.as_mut(), resp.as_ref()) {
+                if (*stop)(resp) {
+                    return false;
+                }
+            }
             failed += 1;
             if !api_retry_allowed() {
                 printf!("{}: status {}, not tried again\n", info, status);
@@ -2010,6 +2028,251 @@ mod tests {
                 (
                     expected,
                     expected_calls,
+                    failures.iter().map(|f| f.to_string()).collect::<Vec<_>>()
+                ),
+                "test number {} ({name})",
+                index + 1
+            );
+        }
+        reset_api_failures();
+    }
+
+    /// `api_page_stop` asks about every HTTP 5xx or 401 answer before it is handled: a stopped
+    /// call is not tried again and is not remembered as failed; everything else is `api_page`
+    /// (the cases of Go `TestAPIPageStop`).
+    #[test]
+    fn api_page_stop_asks_about_server_errors() {
+        std::env::set_var("GHA2DB_SKIPLOG", "1");
+        let _lock = FAILURES_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let answer = |status: u16| {
+            Some(Response {
+                status,
+                ..Response::default()
+            })
+        };
+        let api_err = |status: u16| {
+            Some(Error::Api {
+                method: "GET".to_string(),
+                url: "/x".to_string(),
+                status,
+                message: String::new(),
+                errors: Vec::new(),
+                documentation_url: String::new(),
+            })
+        };
+        let no_answer = || {
+            Some(Error::Url {
+                op: "Get".to_string(),
+                url: "https://api.github.com/x".to_string(),
+                cause: "EOF".to_string(),
+            })
+        };
+        // stop on the gateway answers, like the events feed does
+        #[derive(Clone, Copy)]
+        enum Stop {
+            TooBig,
+            Never,
+            None,
+        }
+        const INFO: &str = "org/repo events page 1";
+        // name, the calls given up earlier, stop, the answers, expected result, expected calls,
+        // the statuses stop was asked about, expected failures
+        type Case = (
+            &'static str,
+            usize,
+            Stop,
+            Vec<PageResult>,
+            bool,
+            usize,
+            Vec<u16>,
+            Vec<&'static str>,
+        );
+        let e503 = || (answer(503), false, api_err(503));
+        let e502 = || (answer(502), false, api_err(502));
+        let cases: Vec<Case> = vec![
+            (
+                "502: stopped at once",
+                0,
+                Stop::TooBig,
+                vec![e502()],
+                false,
+                1,
+                vec![502],
+                vec![],
+            ),
+            (
+                "504: stopped at once",
+                0,
+                Stop::TooBig,
+                vec![(answer(504), false, api_err(504))],
+                false,
+                1,
+                vec![504],
+                vec![],
+            ),
+            (
+                "503 is tried again, the 502 after it stops",
+                0,
+                Stop::TooBig,
+                vec![e503(), e502()],
+                false,
+                2,
+                vec![503, 502],
+                vec![],
+            ),
+            (
+                "500 and 503 are tried again",
+                0,
+                Stop::TooBig,
+                vec![
+                    (answer(500), false, api_err(500)),
+                    e503(),
+                    (answer(200), true, None),
+                ],
+                true,
+                3,
+                vec![500, 503],
+                vec![],
+            ),
+            (
+                "503 on every try is given up",
+                0,
+                Stop::TooBig,
+                vec![e503(), e503(), e503()],
+                false,
+                3,
+                vec![503, 503, 503],
+                vec![INFO],
+            ),
+            (
+                "401 is asked about too",
+                0,
+                Stop::TooBig,
+                vec![
+                    (answer(401), false, api_err(401)),
+                    (answer(200), false, None),
+                ],
+                false,
+                2,
+                vec![401],
+                vec![],
+            ),
+            (
+                "a page that works is not asked about",
+                0,
+                Stop::TooBig,
+                vec![(answer(200), true, None)],
+                true,
+                1,
+                vec![],
+                vec![],
+            ),
+            (
+                "404, 422, no answer are not asked about",
+                0,
+                Stop::TooBig,
+                vec![
+                    (None, false, no_answer()),
+                    (answer(422), false, api_err(422)),
+                ],
+                false,
+                2,
+                vec![],
+                vec![],
+            ),
+            (
+                "404 is not asked about",
+                0,
+                Stop::TooBig,
+                vec![(answer(404), false, api_err(404))],
+                false,
+                1,
+                vec![],
+                vec![],
+            ),
+            (
+                "stop that says no: 502 on every try is given up",
+                0,
+                Stop::Never,
+                vec![e502(), e502(), e502()],
+                false,
+                3,
+                vec![502, 502, 502],
+                vec![INFO],
+            ),
+            (
+                "no stop function: 502 on every try is given up",
+                0,
+                Stop::None,
+                vec![e502(), e502(), e502()],
+                false,
+                3,
+                vec![],
+                vec![INFO],
+            ),
+            // GitHub is not answering (API_FAILURES_PATIENCE): a 502 still stops without a
+            // failure, a 503 is one try
+            (
+                "502 at the limit: stopped, no failure",
+                API_FAILURES_PATIENCE,
+                Stop::TooBig,
+                vec![e502()],
+                false,
+                1,
+                vec![502],
+                vec![],
+            ),
+            (
+                "503 at the limit: one try",
+                API_FAILURES_PATIENCE,
+                Stop::TooBig,
+                vec![e503()],
+                false,
+                1,
+                vec![503],
+                vec![INFO],
+            ),
+        ];
+        for (
+            index,
+            (name, lost, stop, steps, expected, expected_calls, expected_asked, failures),
+        ) in cases.into_iter().enumerate()
+        {
+            reset_api_failures();
+            for _ in 0..lost {
+                api_failed("earlier");
+            }
+            let ctx = retry_ctx(3, 0);
+            let mut steps = steps.into_iter();
+            let mut calls = 0;
+            let mut asked: Vec<u16> = Vec::new();
+            let mut ask = |resp: &Response| {
+                asked.push(resp.status);
+                match stop {
+                    Stop::TooBig => resp.status == 502 || resp.status == 504,
+                    _ => false,
+                }
+            };
+            let stop_fn: Option<&mut dyn FnMut(&Response) -> bool> = match stop {
+                Stop::None => None,
+                _ => Some(&mut ask),
+            };
+            let got = api_page_stop(
+                &ctx,
+                INFO,
+                &mut || {
+                    calls += 1;
+                    steps.next().expect("more calls than answers")
+                },
+                stop_fn,
+            );
+            let recorded = API_FAILURES.lock().unwrap_or_else(|p| p.into_inner())[lost..].to_vec();
+            assert_eq!(
+                (got, calls, asked, recorded),
+                (
+                    expected,
+                    expected_calls,
+                    expected_asked,
                     failures.iter().map(|f| f.to_string()).collect::<Vec<_>>()
                 ),
                 "test number {} ({name})",

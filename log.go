@@ -7,7 +7,31 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
+
+// LogMsgLimit - a message with more bytes than this (512 KiB) is not written to the logs table in full, see CapLogMsg
+const LogMsgLimit = 512 * 1024
+
+// CapLogMsg - the text of a message as the logs table gets it: unchanged when it has at most LogMsgLimit bytes,
+// else its first and its last LogMsgLimit/2 bytes with a note between them that says how many bytes were removed.
+// Both cuts are at UTF-8 character boundaries, so a kept part can be up to 3 bytes shorter.
+// A tool logs the whole output of a command that failed as one message (megabytes for ghapi2db of a big project):
+// such a row matches almost any search of the logs. Standard output always gets the full text.
+func CapLogMsg(msg string) string {
+	if len(msg) <= LogMsgLimit {
+		return msg
+	}
+	head := LogMsgLimit / 2
+	for i := 0; i < utf8.UTFMax-1 && !utf8.RuneStart(msg[head]); i++ {
+		head--
+	}
+	tail := len(msg) - LogMsgLimit/2
+	for i := 0; i < utf8.UTFMax-1 && !utf8.RuneStart(msg[tail]); i++ {
+		tail++
+	}
+	return msg[:head] + fmt.Sprintf("\n(... %d bytes removed ...)\n", tail-head) + msg[tail:]
+}
 
 // Holds data needed to make DB calls
 type logContext struct {
@@ -77,7 +101,7 @@ func logToDB(format string, args ...interface{}) (err error) {
 	if logCtx.ctx.LogToDB == false {
 		return
 	}
-	msg := strings.Trim(fmt.Sprintf(format, args...), " \t\n\r")
+	msg := CapLogMsg(strings.Trim(fmt.Sprintf(format, args...), " \t\n\r"))
 	_, err = ExecSQL(
 		logCtx.con,
 		&logCtx.ctx,

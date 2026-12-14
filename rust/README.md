@@ -1520,7 +1520,9 @@ one collation-dependent case is ignored on non-glibc PostgreSQL servers.
     recent date (issue/PR update, push, fork, release, or a star count the
     snapshot does not know; unknown → processed, not found/moved → skipped)
     it reads `GET /repos/{o}/{r}/events?per_page=100&page=1..3` — the very
-    objects GH Archive is built from — decodes each element with the gha2db
+    objects GH Archive is built from; a page GitHub answers with 502 or 504
+    is read 10, then 1 event per page instead, see "Feed pages GitHub cannot
+    build" below — decodes each element with the gha2db
     `Event` type and writes it with the shared gha2db writer (`lib.WriteToDB`
     / `devstatscode::ghawriter::write_to_db`) under its **native id (banded
     after the event-id band epoch, see the gha2db notes), actor and time
@@ -2632,6 +2634,53 @@ one collation-dependent case is ignored on non-glibc PostgreSQL servers.
   nothing of the failing one is stored; after the repair the next run
   leaves the database of a run that never failed). All four fail with the
   writers from before the change.
+* Feed pages GitHub cannot build (2026-12-14, Go and Rust alike; found by
+  the megacheck: 29 `ghapi2db` runs on prod and 12 on test "gave up GitHub
+  API calls after all retries" in three days). From 2026-12-11 GitHub
+  answers `502` after 10 seconds for a page of 100 events of a repository
+  events feed that is full of release events with many assets (60 kB to
+  150 kB an event: `podman-desktop/testing-prereleases`,
+  `flatcar/sysext-bakery`, `open-telemetry/opentelemetry-collector-releases`,
+  `godotengine/godot-builds`, ...), on every try. The pass tried six times,
+  gave the feed up and the run ended with status 3, on every run. Fix in
+  both implementations (`cmd/ghapi2db/feed.go`, `rust/cmd/ghapi2db/src/feed.rs`):
+  a feed page answered with `502` or `504` is not tried again; the same
+  events are asked for 10 per page, and 1 per page when that fails the same
+  way (`feedPageSizes`: every size divides the one before, so the position in
+  the feed maps to a page start: the events from the 101st on are page 11 of
+  10 events; the feed is its newest 300 events at any page size, GitHub
+  answers 422 beyond them). The smaller size is kept for the rest of that
+  repository's feed in the run. The line `<pass>: <org/repo> events page N:
+  status 502, asking for 10 events per page` tells it; the pages of a
+  smaller size are named `events page N (10 per page)`. Every other error
+  (500, 503, 401, no answer), and a `502` / `504` at 1 event per page, is
+  handled as before: tried again, then given up, named in the last line,
+  status 3. `apiPageStop` / `api_page_stop` is `apiPage` with a function
+  that is asked about every 5xx or 401 answer before it is handled.
+  Tests: Go `TestAPIPageStop`, `TestFeedPageSizes`
+  (`cmd/ghapi2db/retry_test.go`); Rust
+  `api_page_stop_asks_about_server_errors`, `feed_page_sizes`; compat: five
+  `repo_events_*` cases in `ghapi2db` (10 per page; 1 per page with an empty
+  page; from the middle of a feed up to the 300th event; given up when 1 per
+  page fails too; 503 and 500 keep the page size).
+* Megabyte rows in the logs table (2026-12-14, Go and Rust alike; found
+  with the item above). A tool logs the whole standard output of a command
+  that failed as one message (`exec.go`), and `ghapi2db` logs some lists as
+  one message: the prod `gha_logs` held 19 messages of 1 to 9.3 MB and 314
+  of 100 kB to 1 MB. Such a row matches almost any `like '%...%'` search of
+  the logs, and psql's table format pads every line of it to its longest
+  line (29 GB of output for the 9.3 MB row). Fix in both implementations
+  (`CapLogMsg` in `log.go`, `cap_log_msg` in `log.rs`): a message of more
+  than 512 KiB (`LogMsgLimit`, 524,288 bytes) is written to `gha_logs` as
+  its first 256 KiB, the line `(... N bytes removed ...)` and its last 256
+  KiB; both cuts are moved to UTF-8 character boundaries (N is what was
+  really removed). Messages up to the limit are stored as before, and
+  standard output always gets the full text. Tests: Go `TestCapLogMsg`
+  (`log_test.go`); Rust `cap_log_msg_cases`; compat
+  `failed_command_output_over_the_log_limit_is_capped_in_the_logs_table` in
+  `gha2db_sync` (a child that prints 1.2 MB and ends with status 3: the rows
+  Go and Rust store are equal to the expected text, both cuts inside a
+  3 byte character).
 
 ### Rust-only bugs found after go-live (Go was correct)
 

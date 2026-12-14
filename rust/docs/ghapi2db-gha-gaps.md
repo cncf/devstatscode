@@ -305,7 +305,9 @@ comments, reviews and forks passes see the feed's native events before synthesiz
 every repository the heartbeat shows *any* activity for since `recent_dt` (issue or PR update, push, fork,
 release, or a star count differing from the snapshot; unknown heartbeat → processed; not found / moved →
 skipped): `GET /repos/{owner}/{repo}/events?per_page=100&page=N` for N = 1..3 (GitHub returns 422 for
-page 4). Every element is decoded with the gha2db `Event` type (Go `jsoniter` / Rust `serde`) and written
+page 4). A page GitHub answers with 502 or 504 (it gives up after 10 seconds on a page full of release
+events with many assets, 2026-12) is not tried again: the same events are read 10 per page, then 1 per
+page, for the rest of that feed (the 300 newest events at any page size). Every element is decoded with the gha2db `Event` type (Go `jsoniter` / Rust `serde`) and written
 with the shared gha2db writer (`lib.WriteToDB` / `devstatscode::ghawriter::write_to_db`, moved out of
 `cmd/gha2db` for this — no behaviour change for gha2db, its 60 compat scenarios stayed green) under the
 event's **native id, actor and time stamp**, hide.csv anonymisation and the gha2db actor filters (`GHA2DB_ACTORS_FILTER`/`ALLOW`/`FORBID`) included; an id that already exists

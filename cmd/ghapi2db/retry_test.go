@@ -175,3 +175,110 @@ func TestAPIPageRetries(t *testing.T) {
 		}
 	}
 }
+
+// apiPageStop asks about every HTTP 5xx or 401 answer before it is handled: a stopped call is not tried again and
+// is not remembered as failed; everything else is apiPage
+func TestAPIPageStop(t *testing.T) {
+	lib.FatalOnError(os.Setenv("GHA2DB_SKIPLOG", "1"))
+	defer func() { _ = os.Unsetenv("GHA2DB_SKIPLOG") }()
+	defer resetAPIFailures()
+	answer := func(status int) *github.Response {
+		return &github.Response{Response: &http.Response{StatusCode: status}}
+	}
+	apiErr := func(status int) error {
+		return &github.ErrorResponse{Response: &http.Response{StatusCode: status, Request: &http.Request{Method: "GET", URL: &url.URL{Path: "/x"}}}}
+	}
+	noAnswer := &url.Error{Op: "Get", URL: "https://api.github.com/x", Err: io.EOF}
+	type step struct {
+		resp *github.Response
+		more bool
+		err  error
+	}
+	// stop on the gateway answers, like the events feed does
+	tooBig := func(resp *github.Response) bool { return feedPageTooBig(resp) }
+	never := func(resp *github.Response) bool { return false }
+	var testCases = []struct {
+		name     string
+		lost     int
+		stop     func(*github.Response) bool
+		steps    []step
+		expected bool
+		calls    int
+		asked    []int // the statuses stop was asked about
+		failures []string
+	}{
+		{"502: stopped at once", 0, tooBig, []step{{answer(502), false, apiErr(502)}}, false, 1, []int{502}, nil},
+		{"504: stopped at once", 0, tooBig, []step{{answer(504), false, apiErr(504)}}, false, 1, []int{504}, nil},
+		{"503 is tried again, the 502 after it stops", 0, tooBig, []step{{answer(503), false, apiErr(503)}, {answer(502), false, apiErr(502)}}, false, 2, []int{503, 502}, nil},
+		{"500 and 503 are tried again", 0, tooBig, []step{{answer(500), false, apiErr(500)}, {answer(503), false, apiErr(503)}, {answer(200), true, nil}}, true, 3, []int{500, 503}, nil},
+		{"503 on every try is given up", 0, tooBig, []step{{answer(503), false, apiErr(503)}, {answer(503), false, apiErr(503)}, {answer(503), false, apiErr(503)}}, false, 3, []int{503, 503, 503}, []string{"org/repo events page 1"}},
+		{"401 is asked about too", 0, tooBig, []step{{answer(401), false, apiErr(401)}, {answer(200), false, nil}}, false, 2, []int{401}, nil},
+		{"a page that works is not asked about", 0, tooBig, []step{{answer(200), true, nil}}, true, 1, nil, nil},
+		{"404, 422, no answer are not asked about", 0, tooBig, []step{{nil, false, noAnswer}, {answer(422), false, apiErr(422)}}, false, 2, nil, nil},
+		{"404 is not asked about", 0, tooBig, []step{{answer(404), false, apiErr(404)}}, false, 1, nil, nil},
+		{"stop that says no: 502 on every try is given up", 0, never, []step{{answer(502), false, apiErr(502)}, {answer(502), false, apiErr(502)}, {answer(502), false, apiErr(502)}}, false, 3, []int{502, 502, 502}, []string{"org/repo events page 1"}},
+		{"no stop function: 502 on every try is given up", 0, nil, []step{{answer(502), false, apiErr(502)}, {answer(502), false, apiErr(502)}, {answer(502), false, apiErr(502)}}, false, 3, nil, []string{"org/repo events page 1"}},
+		// GitHub is not answering (apiFailuresPatience): a 502 still stops without a failure, a 503 is one try
+		{"502 at the limit: stopped, no failure", apiFailuresPatience, tooBig, []step{{answer(502), false, apiErr(502)}}, false, 1, []int{502}, nil},
+		{"503 at the limit: one try", apiFailuresPatience, tooBig, []step{{answer(503), false, apiErr(503)}}, false, 1, []int{503}, []string{"org/repo events page 1"}},
+	}
+	for index, test := range testCases {
+		resetAPIFailures()
+		for i := 0; i < test.lost; i++ {
+			apiFailed("earlier")
+		}
+		ctx := &lib.Ctx{MaxGHAPIRetry: 3, MaxGHAPIWaitSeconds: 0}
+		calls := 0
+		var asked []int
+		stop := test.stop
+		if stop != nil {
+			stop = func(resp *github.Response) bool {
+				asked = append(asked, resp.StatusCode)
+				return test.stop(resp)
+			}
+		}
+		got := apiPageStop(ctx, "org/repo events page 1", func() (*github.Response, bool, error) {
+			s := test.steps[calls]
+			calls++
+			return s.resp, s.more, s.err
+		}, stop)
+		gAPIFailuresMtx.Lock()
+		failures := append([]string(nil), gAPIFailed[test.lost:]...)
+		gAPIFailuresMtx.Unlock()
+		if got != test.expected || calls != test.calls || !reflect.DeepEqual(asked, test.asked) || !reflect.DeepEqual(failures, test.failures) {
+			t.Errorf(
+				"test number %d (%s): expected %v after %d call(s), asked about %v, failures %v; got %v after %d, %v, %v",
+				index+1, test.name, test.expected, test.calls, test.asked, test.failures, got, calls, asked, failures,
+			)
+		}
+	}
+}
+
+// The page sizes of the events feed: 100, then 10, then 1 events per page
+func TestFeedPageSizes(t *testing.T) {
+	if !reflect.DeepEqual(feedPageSizes, []int{100, 10, 1}) || feedPerPage != 100 || feedMaxPages != 3 {
+		t.Errorf("unexpected feed page sizes: %v, %d per page, %d pages", feedPageSizes, feedPerPage, feedMaxPages)
+	}
+	for _, test := range [][2]int{{100, 10}, {10, 1}, {1, 0}, {0, 0}, {50, 10}, {5, 1}, {1000, 100}} {
+		if got := feedSmallerPage(test[0]); got != test[1] {
+			t.Errorf("after %d events per page: expected %d, got %d", test[0], test[1], got)
+		}
+	}
+	// a page of a smaller size starts where a page of a bigger size does, and the feed's 300 events are whole pages
+	for i, size := range feedPageSizes {
+		if (feedPerPage*feedMaxPages)%size != 0 || (i > 0 && feedPageSizes[i-1]%size != 0) {
+			t.Errorf("page size %d does not divide the feed or the size before it", size)
+		}
+	}
+	for _, test := range []struct {
+		status   int
+		expected bool
+	}{{502, true}, {504, true}, {500, false}, {503, false}, {401, false}, {200, false}, {404, false}, {422, false}} {
+		if got := feedPageTooBig(&github.Response{Response: &http.Response{StatusCode: test.status}}); got != test.expected {
+			t.Errorf("status %d: expected %v, got %v", test.status, test.expected, got)
+		}
+	}
+	if feedPageTooBig(nil) {
+		t.Errorf("no answer is not a page that is too big")
+	}
+}

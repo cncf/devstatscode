@@ -139,6 +139,36 @@ fn write_stdout_bytes(s: &[u8]) {
     }
 }
 
+/// Go `LogMsgLimit`: a message with more bytes than this (512 KiB) is not written to `gha_logs`
+/// in full, see [`cap_log_msg`].
+pub const LOG_MSG_LIMIT: usize = 512 * 1024;
+
+/// Go `CapLogMsg`: the text of a message as `gha_logs` gets it: unchanged when it has at most
+/// [`LOG_MSG_LIMIT`] bytes, else its first and its last `LOG_MSG_LIMIT / 2` bytes with a note
+/// between them that says how many bytes were removed. Both cuts are at UTF-8 character
+/// boundaries, so a kept part can be up to 3 bytes shorter. A tool logs the whole output of a
+/// command that failed as one message (megabytes for ghapi2db of a big project): such a row
+/// matches almost any search of the logs. Standard output always gets the full text.
+pub fn cap_log_msg(msg: &str) -> std::borrow::Cow<'_, str> {
+    if msg.len() <= LOG_MSG_LIMIT {
+        return std::borrow::Cow::Borrowed(msg);
+    }
+    let mut head = LOG_MSG_LIMIT / 2;
+    while !msg.is_char_boundary(head) {
+        head -= 1;
+    }
+    let mut tail = msg.len() - LOG_MSG_LIMIT / 2;
+    while !msg.is_char_boundary(tail) {
+        tail += 1;
+    }
+    std::borrow::Cow::Owned(format!(
+        "{}\n(... {} bytes removed ...)\n{}",
+        &msg[..head],
+        tail - head,
+        &msg[tail..]
+    ))
+}
+
 /// [`printf`] for a message that may not be valid UTF-8 (a Go string built
 /// from raw column bytes): the bytes reach stdout unchanged, the `gha_logs`
 /// copy is lossily converted.
@@ -161,7 +191,7 @@ pub fn printf_bytes(msg: &[u8]) -> usize {
             write_stdout_bytes(&out);
             if lc.ctx.log_to_db {
                 let lossy = String::from_utf8_lossy(msg).into_owned();
-                let trimmed = lossy.trim_matches([' ', '\t', '\n', '\r']);
+                let trimmed = cap_log_msg(lossy.trim_matches([' ', '\t', '\n', '\r']));
                 let _ = crate::pg::exec_sql(
                     &lc.con,
                     &lc.ctx,
@@ -173,7 +203,7 @@ pub fn printf_bytes(msg: &[u8]) -> usize {
                         SqlArg::from(lc.prog.as_str()),
                         SqlArg::from(lc.proj.as_str()),
                         SqlArg::from(lc.run_dt),
-                        SqlArg::from(trimmed),
+                        SqlArg::from(trimmed.as_ref()),
                     ],
                 );
             }
@@ -203,7 +233,7 @@ pub fn printf(msg: &str) -> usize {
     };
     write_stdout(&out);
     if lc.ctx.log_to_db {
-        let trimmed = msg.trim_matches([' ', '\t', '\n', '\r']);
+        let trimmed = cap_log_msg(msg.trim_matches([' ', '\t', '\n', '\r']));
         let _ = crate::pg::exec_sql(
             &lc.con,
             &lc.ctx,
@@ -215,7 +245,7 @@ pub fn printf(msg: &str) -> usize {
                 SqlArg::from(lc.prog.as_str()),
                 SqlArg::from(lc.proj.as_str()),
                 SqlArg::from(lc.run_dt),
-                SqlArg::from(trimmed),
+                SqlArg::from(trimmed.as_ref()),
             ],
         );
     }
@@ -281,5 +311,167 @@ mod tests {
         let p = program_name();
         assert!(!p.contains('/'));
         assert!(!p.is_empty());
+    }
+
+    /// A message of more than `LOG_MSG_LIMIT` bytes is written to the logs table as its first
+    /// and last halves of the limit with a note between them; shorter messages are not changed
+    /// (the cases of Go `TestCapLogMsg`).
+    #[test]
+    fn cap_log_msg_cases() {
+        let limit = LOG_MSG_LIMIT;
+        let half = limit / 2;
+        assert_eq!(limit, 524288);
+        let note = |removed: usize| format!("\n(... {removed} bytes removed ...)\n");
+        // n bytes of ASCII with a different character at every position of a 64 byte cycle
+        let text =
+            |n: usize| -> String { (0..n).map(|i| (b'0' + (i % 64) as u8) as char).collect() };
+        // ASCII text of `total` bytes with the string `s` starting at byte `at`
+        let around = |total: usize, at: usize, s: &str| -> String {
+            format!("{}{}{}", text(at), s, text(total - at - s.len()))
+        };
+        let big = text(9281556);
+        let over = text(limit + 1);
+        let mega = text(1 << 20);
+        let cases: Vec<(&str, String, String)> = vec![
+            ("empty", String::new(), String::new()),
+            (
+                "short",
+                "ghapi2db: 1 GitHub API call(s) failed".to_string(),
+                "ghapi2db: 1 GitHub API call(s) failed".to_string(),
+            ),
+            ("one byte under the limit", text(limit - 1), text(limit - 1)),
+            ("exactly the limit", text(limit), text(limit)),
+            (
+                "multi-byte text of exactly the limit",
+                "€".repeat(limit / 3) + "ab",
+                "€".repeat(limit / 3) + "ab",
+            ),
+            (
+                "one byte over the limit",
+                over.clone(),
+                format!("{}{}{}", &over[..half], note(1), &over[half + 1..]),
+            ),
+            (
+                "a megabyte",
+                mega.clone(),
+                format!(
+                    "{}{}{}",
+                    &mega[..half],
+                    note((1 << 20) - limit),
+                    &mega[(1 << 20) - half..]
+                ),
+            ),
+            (
+                "the 9.3 MB output of a failed command",
+                big.clone(),
+                format!(
+                    "{}{}{}",
+                    &big[..half],
+                    note(big.len() - limit),
+                    &big[big.len() - half..]
+                ),
+            ),
+            // the first cut falls inside a character: the kept beginning ends before that character
+            (
+                "2 byte character over the first cut",
+                around(limit + 100, half - 1, "ż"),
+                format!(
+                    "{}{}{}",
+                    text(half - 1),
+                    note(100 + 1),
+                    &around(limit + 100, half - 1, "ż")[half + 100..]
+                ),
+            ),
+            (
+                "3 byte character over the first cut",
+                around(limit + 100, half - 2, "€"),
+                format!(
+                    "{}{}{}",
+                    text(half - 2),
+                    note(100 + 2),
+                    &around(limit + 100, half - 2, "€")[half + 100..]
+                ),
+            ),
+            (
+                "4 byte character over the first cut",
+                around(limit + 100, half - 3, "😀"),
+                format!(
+                    "{}{}{}",
+                    text(half - 3),
+                    note(100 + 3),
+                    &around(limit + 100, half - 3, "😀")[half + 100..]
+                ),
+            ),
+            (
+                "a character that ends at the first cut is kept",
+                around(limit + 100, half - 3, "€"),
+                format!(
+                    "{}€{}{}",
+                    text(half - 3),
+                    note(100),
+                    &around(limit + 100, half - 3, "€")[half + 100..]
+                ),
+            ),
+            // the second cut falls inside a character: the kept end starts after that character
+            (
+                "2 byte character over the second cut",
+                around(limit + 100, half + 100 - 1, "ż"),
+                format!(
+                    "{}{}{}",
+                    text(half),
+                    note(100 + 1),
+                    &around(limit + 100, half + 100 - 1, "ż")[half + 100 + 1..]
+                ),
+            ),
+            (
+                "4 byte character over the second cut",
+                around(limit + 100, half + 100 - 1, "😀"),
+                format!(
+                    "{}{}{}",
+                    text(half),
+                    note(100 + 3),
+                    &around(limit + 100, half + 100 - 1, "😀")[half + 100 + 3..]
+                ),
+            ),
+            (
+                "a character that starts at the second cut is kept",
+                around(limit + 100, half + 100, "😀"),
+                format!(
+                    "{}{}{}",
+                    text(half),
+                    note(100),
+                    &around(limit + 100, half + 100, "😀")[half + 100..]
+                ),
+            ),
+            // all of it multi-byte: 3 byte characters, both cuts move
+            (
+                "3 byte characters only",
+                "€".repeat(limit),
+                format!(
+                    "{}{}{}",
+                    "€".repeat(half / 3),
+                    note(3 * limit - 2 * (half / 3) * 3),
+                    "€".repeat(half / 3)
+                ),
+            ),
+        ];
+        for (index, (name, msg, expected)) in cases.iter().enumerate() {
+            let got = cap_log_msg(msg);
+            assert!(
+                got == expected.as_str(),
+                "test number {} ({name}): expected {} bytes, got {} bytes",
+                index + 1,
+                expected.len(),
+                got.len()
+            );
+            // a message that fits is not copied
+            assert_eq!(
+                matches!(got, std::borrow::Cow::Borrowed(_)),
+                msg.len() <= limit,
+                "test number {} ({name})",
+                index + 1
+            );
+            assert!(msg.len() <= limit || got.len() <= limit + note(msg.len()).len());
+        }
     }
 }

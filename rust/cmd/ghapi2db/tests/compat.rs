@@ -13052,3 +13052,347 @@ fn sha256_commit_ids_in_restored_comments_and_reviews() {
         );
     });
 }
+
+// ---------------------------------------------------------------------------
+// Repository events feed: smaller pages when GitHub cannot build a page
+// ---------------------------------------------------------------------------
+
+/// The `Link`-header base of the feed pages of `per_page` events.
+fn feed_sized_base(repo: &str, per_page: i64) -> String {
+    format!("{}?per_page={per_page}", feed_path(repo))
+}
+
+/// The route of page `page` of the feed read `per_page` events at a time.
+fn feed_sized_page(repo: &str, per_page: i64, page: i64) -> String {
+    format!("{}&page={page}", feed_sized_base(repo, per_page))
+}
+
+/// How many requests asked for this page of the feed of org/repo.
+fn feed_requests(s: &Side, per_page: i64, page: i64) -> usize {
+    let wanted = format!("GET /repos/org/repo/events?page={page}&per_page={per_page} ");
+    s.requests()
+        .iter()
+        .filter(|r| r.starts_with(&wanted))
+        .count()
+}
+
+/// How many requests asked for any page of `per_page` events of the feed of org/repo.
+fn feed_size_requests(s: &Side, per_page: i64) -> usize {
+    let wanted = format!("&per_page={per_page} ");
+    s.requests()
+        .iter()
+        .filter(|r| r.starts_with("GET /repos/org/repo/events?page=") && r.contains(&wanted))
+        .count()
+}
+
+const FEED_ASKING: &str = "ghapi2db repo events: org/repo events page ";
+
+#[test]
+fn repo_events_smaller_pages_when_github_cannot_build_a_page() {
+    // Production, 2026-12-11: GitHub answers 502 after 10 seconds for a page of 100 events of a
+    // feed full of release events with many assets, on every try. The answer is not tried
+    // again: the same events are read 10 per page, nothing is lost and the run is clean.
+    let sides = check(
+        Case::new("fe_small10", Pass::RepoEvents)
+            .env("GHA2DB_MAX_GHAPI_WAIT", "0")
+            .setup(|gh| {
+                gh.get(
+                    &feed_sized_base(REPO, 100),
+                    vec![Scripted::error(502, "Server Error")],
+                );
+                // GitHub filters a page after it cut it: 10, 8 and 5 events, `Link: next` decides
+                for (page, n) in [(1, 10), (2, 8), (3, 5)] {
+                    gh.get(
+                        &feed_sized_page(REPO, 10, page),
+                        vec![Scripted::ok(&feed_watch_events(
+                            (REPO_ID, REPO),
+                            9300001 + (page - 1) * 10,
+                            n,
+                            &format!("2020-05-0{}T10:00:00Z", 4 - page),
+                            None,
+                        ))
+                        .paged(&feed_sized_base(REPO, 10), page, 3)],
+                    );
+                }
+            }),
+    );
+    both(&sides, |s| {
+        s.expect_line(
+            0,
+            "ghapi2db repo events: org/repo events page 1: status 502, asking for 10 events per page",
+        );
+        assert_eq!(count_lines(s, FEED_ASKING, " events per page"), 1);
+        // no retry, no wait, nothing given up
+        assert_eq!(count_lines(s, FEED_ASKING, "/2"), 0);
+        s.expect_no_prefix(0, "ghapi2db: ");
+        s.expect_line(
+            0,
+            "ghapi2db repo events: processed 1 repos, 3 pages, checked 23, restored 23",
+        );
+        assert_eq!(s.code(0), Some(0));
+        assert_eq!(feed_size_requests(s, 100), 1);
+        assert_eq!(feed_requests(s, 100, 1), 1);
+        for page in 1..=3 {
+            assert_eq!(feed_requests(s, 10, page), 1, "page {page}");
+        }
+        assert_eq!(feed_size_requests(s, 10), 3);
+        assert_eq!(feed_size_requests(s, 1), 0);
+        assert_eq!(
+            s.count("select count(*) from gha_events where type = 'WatchEvent' and id > 9300000"),
+            23
+        );
+    });
+}
+
+#[test]
+fn repo_events_one_event_per_page_when_ten_are_too_many() {
+    // Two of the production feeds cannot be served 10 events per page either (502 or 504): they
+    // are read one event per page. A page can be empty (GitHub filtered its event) while more
+    // pages follow.
+    let sides = check(
+        Case::new("fe_small1", Pass::RepoEvents)
+            .env("GHA2DB_MAX_GHAPI_WAIT", "0")
+            .setup(|gh| {
+                gh.get(
+                    &feed_sized_base(REPO, 100),
+                    vec![Scripted::error(502, "Server Error")],
+                );
+                gh.get(
+                    &feed_sized_base(REPO, 10),
+                    vec![Scripted::error(504, "Gateway Timeout")],
+                );
+                for page in 1..=4 {
+                    let events = if page == 2 {
+                        json!([])
+                    } else {
+                        feed_watch_events(
+                            (REPO_ID, REPO),
+                            9310000 + page,
+                            1,
+                            &format!("2020-05-0{}T10:00:00Z", 5 - page),
+                            None,
+                        )
+                    };
+                    gh.get(
+                        &feed_sized_page(REPO, 1, page),
+                        vec![Scripted::ok(&events).paged(&feed_sized_base(REPO, 1), page, 4)],
+                    );
+                }
+            }),
+    );
+    both(&sides, |s| {
+        s.expect_line(
+            0,
+            "ghapi2db repo events: org/repo events page 1: status 502, asking for 10 events per page",
+        );
+        s.expect_line(
+            0,
+            "ghapi2db repo events: org/repo events page 1 (10 per page): status 504, asking for 1 events per page",
+        );
+        assert_eq!(count_lines(s, FEED_ASKING, " events per page"), 2);
+        assert_eq!(count_lines(s, FEED_ASKING, "/2"), 0);
+        s.expect_no_prefix(0, "ghapi2db: ");
+        s.expect_line(
+            0,
+            "ghapi2db repo events: processed 1 repos, 4 pages, checked 3, restored 3",
+        );
+        assert_eq!(s.code(0), Some(0));
+        assert_eq!(feed_size_requests(s, 100), 1);
+        assert_eq!(feed_size_requests(s, 10), 1);
+        for page in 1..=4 {
+            assert_eq!(feed_requests(s, 1, page), 1, "page {page}");
+        }
+        assert_eq!(feed_size_requests(s, 1), 4);
+        assert_eq!(
+            s.query("select id from gha_events where id > 9310000 and id < 9320000 order by id"),
+            vec![
+                vec!["9310001".to_string()],
+                vec!["9310003".to_string()],
+                vec!["9310004".to_string()]
+            ]
+        );
+    });
+}
+
+#[test]
+fn repo_events_smaller_pages_start_where_the_big_page_did() {
+    // The first page of 100 events is served, the second one is not: the events from the 101st
+    // on are read 10 per page (page 11), down to the 300th event (page 30). GitHub announces a
+    // page 31; it is not asked for (422, as page 4 of 100 events).
+    let sides = check(
+        Case::new("fe_smallmid", Pass::RepoEvents)
+            .env("GHA2DB_MAX_GHAPI_WAIT", "0")
+            .setup(|gh| {
+                gh.get(
+                    &feed_sized_page(REPO, 100, 1),
+                    vec![Scripted::ok(&feed_watch_events(
+                        (REPO_ID, REPO),
+                        9320001,
+                        96,
+                        "2020-05-03T10:00:00Z",
+                        None,
+                    ))
+                    .paged(&feed_sized_base(REPO, 100), 1, 3)],
+                );
+                gh.get(
+                    &feed_sized_page(REPO, 100, 2),
+                    vec![Scripted::error(502, "Server Error")],
+                );
+                for page in 11..=31 {
+                    gh.get(
+                        &feed_sized_page(REPO, 10, page),
+                        vec![Scripted::ok(&feed_watch_events(
+                            (REPO_ID, REPO),
+                            9320001 + (page - 1) * 10,
+                            10,
+                            "2020-05-02T10:00:00Z",
+                            None,
+                        ))
+                        .paged(&feed_sized_base(REPO, 10), page, 31)],
+                    );
+                }
+            }),
+    );
+    both(&sides, |s| {
+        s.expect_line(
+            0,
+            "ghapi2db repo events: org/repo events page 2: status 502, asking for 10 events per page",
+        );
+        assert_eq!(count_lines(s, FEED_ASKING, " events per page"), 1);
+        assert_eq!(count_lines(s, FEED_ASKING, "/2"), 0);
+        s.expect_no_prefix(0, "ghapi2db: ");
+        s.expect_line(
+            0,
+            "ghapi2db repo events: processed 1 repos, 21 pages, checked 296, restored 296",
+        );
+        assert_eq!(s.code(0), Some(0));
+        assert_eq!(feed_requests(s, 100, 1), 1);
+        assert_eq!(feed_requests(s, 100, 2), 1);
+        assert_eq!(feed_size_requests(s, 100), 2);
+        for page in 11..=30 {
+            assert_eq!(feed_requests(s, 10, page), 1, "page {page}");
+        }
+        assert_eq!(feed_size_requests(s, 10), 20);
+        assert_eq!(feed_size_requests(s, 1), 0);
+        assert_eq!(
+            s.count("select count(*) from gha_events where id > 9320000 and id < 9330000"),
+            296
+        );
+    });
+}
+
+#[test]
+fn repo_events_given_up_when_one_event_per_page_fails_too() {
+    // GitHub answers 502 whatever the page size: one event per page is tried again like any
+    // other call, then given up and reported, as before (the worst case is what it was).
+    let sides = check(
+        Case::new("fe_smallfail", Pass::RepoEvents)
+            .env("GHA2DB_MAX_GHAPI_WAIT", "0")
+            .setup(|gh| {
+                gh.get(&feed_path(REPO), vec![Scripted::error(502, "Server Error")]);
+            }),
+    );
+    both(&sides, |s| {
+        s.expect_line(
+            0,
+            "ghapi2db repo events: org/repo events page 1: status 502, asking for 10 events per page",
+        );
+        s.expect_line(
+            0,
+            "ghapi2db repo events: org/repo events page 1 (10 per page): status 502, asking for 1 events per page",
+        );
+        s.expect_line(
+            0,
+            "ghapi2db repo events: org/repo events page 1 (1 per page): status 502, retry 1/2",
+        );
+        s.expect_line(
+            0,
+            "ghapi2db repo events: org/repo events page 1 (1 per page): status 502, retry 2/2",
+        );
+        s.expect_line(
+            0,
+            "ghapi2db repo events: org/repo events page 1 (1 per page): giving up after 2 retries",
+        );
+        s.expect_line(
+            0,
+            &lost_calls(
+                1,
+                "ghapi2db repo events: org/repo events page 1 (1 per page)",
+            ),
+        );
+        assert_eq!(s.code(0), Some(3));
+        assert_eq!(feed_size_requests(s, 100), 1);
+        assert_eq!(feed_size_requests(s, 10), 1);
+        assert_eq!(feed_size_requests(s, 1), 2);
+    });
+}
+
+#[test]
+fn repo_events_other_server_errors_keep_the_page_size() {
+    // Only 502 and 504 mean that the page is too big. A 503 is tried again with the same page
+    // size and recovers...
+    let sides = check(
+        Case::new("fe_503", Pass::RepoEvents)
+            .env("GHA2DB_MAX_GHAPI_WAIT", "0")
+            .setup(|gh| {
+                gh.get(
+                    &feed_sized_page(REPO, 100, 1),
+                    vec![
+                        Scripted::error(503, "Service Unavailable"),
+                        Scripted::ok(&feed_watch_events(
+                            (REPO_ID, REPO),
+                            9340001,
+                            5,
+                            "2020-05-03T10:00:00Z",
+                            None,
+                        )),
+                    ],
+                );
+            }),
+    );
+    both(&sides, |s| {
+        s.expect_line(
+            0,
+            "ghapi2db repo events: org/repo events page 1: status 503, retry 1/2",
+        );
+        s.expect_line(
+            0,
+            "ghapi2db repo events: org/repo events page 1: recovered after 1 retries",
+        );
+        assert_eq!(count_lines(s, FEED_ASKING, " events per page"), 0);
+        s.expect_no_prefix(0, "ghapi2db: ");
+        s.expect_line(
+            0,
+            "ghapi2db repo events: processed 1 repos, 1 pages, checked 5, restored 5",
+        );
+        assert_eq!(s.code(0), Some(0));
+        assert_eq!(feed_size_requests(s, 100), 2);
+        assert_eq!(feed_size_requests(s, 10), 0);
+    });
+    // ... and a 500 on every try is given up with the page size it had
+    let sides = check(
+        Case::new("fe_500", Pass::RepoEvents)
+            .env("GHA2DB_MAX_GHAPI_WAIT", "0")
+            .setup(|gh| {
+                gh.get(
+                    &feed_path(REPO),
+                    vec![Scripted::error(500, "Internal Server Error")],
+                );
+            }),
+    );
+    both(&sides, |s| {
+        s.expect_line(
+            0,
+            "ghapi2db repo events: org/repo events page 1: giving up after 2 retries",
+        );
+        assert_eq!(count_lines(s, FEED_ASKING, " events per page"), 0);
+        s.expect_line(
+            0,
+            &lost_calls(1, "ghapi2db repo events: org/repo events page 1"),
+        );
+        assert_eq!(s.code(0), Some(3));
+        assert_eq!(feed_size_requests(s, 100), 2);
+        assert_eq!(feed_size_requests(s, 10), 0);
+        assert_eq!(feed_size_requests(s, 1), 0);
+    });
+}

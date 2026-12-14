@@ -25,11 +25,32 @@ const (
 	feedMaxPages = 3
 )
 
+// feedPageSizes - GitHub answers 502 (or 504) after 10 seconds when a page of a feed takes too long to build
+// (release events with many assets, 2026-12): the same part of the feed is then asked for in smaller pages.
+// Every size divides the one before it, so a page of a smaller size starts where a page of a bigger size does.
+// The feed is the newest feedPerPage*feedMaxPages events whatever the page size (422 beyond them)
+var feedPageSizes = []int{feedPerPage, 10, 1}
+
+// feedSmallerPage - the page size to ask for when a page of perPage events cannot be served, 0 when there is none
+func feedSmallerPage(perPage int) int {
+	for _, size := range feedPageSizes {
+		if size < perPage {
+			return size
+		}
+	}
+	return 0
+}
+
+// feedPageTooBig - GitHub gave up building the page
+func feedPageTooBig(resp *github.Response) bool {
+	return resp != nil && (resp.StatusCode == 502 || resp.StatusCode == 504)
+}
+
 // feedPage - one page of the repository events feed as raw JSON objects
-func feedPage(gctx context.Context, gc *ghClients, org, repo string, page int) ([]json.RawMessage, *github.Response, error) {
+func feedPage(gctx context.Context, gc *ghClients, org, repo string, perPage, page int) ([]json.RawMessage, *github.Response, error) {
 	var events []json.RawMessage
 	resp, err := gc.do(func(cl *github.Client) (*github.Response, error) {
-		req, err := cl.NewRequest("GET", fmt.Sprintf("repos/%s/%s/events?per_page=%d&page=%d", org, repo, feedPerPage, page), nil)
+		req, err := cl.NewRequest("GET", fmt.Sprintf("repos/%s/%s/events?per_page=%d&page=%d", org, repo, perPage, page), nil)
 		if err != nil {
 			return nil, err
 		}
@@ -57,20 +78,39 @@ func restoreRepoEventsRepo(gctx context.Context, gc *ghClients, c *sql.DB, ctx *
 		}
 		return
 	}
-	for page := 1; page <= feedMaxPages; page++ {
+	// offset - the events of the feed read so far (as GitHub counts them, before it filters the pages)
+	perPage := feedPerPage
+	for offset := 0; offset < feedPerPage*feedMaxPages; {
+		page := offset/perPage + 1
 		var (
 			events []json.RawMessage
 			got    bool
 		)
 		info := fmt.Sprintf("%s: %s events page %d", name, orgRepo, page)
-		more := apiPage(ctx, info, func() (*github.Response, bool, error) {
-			evs, resp, err := feedPage(gctx, gc, org, repo, page)
+		if perPage != feedPerPage {
+			info += fmt.Sprintf(" (%d per page)", perPage)
+		}
+		smaller, tooBig := feedSmallerPage(perPage), 0
+		more := apiPageStop(ctx, info, func() (*github.Response, bool, error) {
+			evs, resp, err := feedPage(gctx, gc, org, repo, perPage, page)
 			if err != nil {
 				return resp, false, err
 			}
 			events, got = evs, true
 			return resp, resp.NextPage > 0, nil
+		}, func(resp *github.Response) bool {
+			if smaller == 0 || !feedPageTooBig(resp) {
+				return false
+			}
+			tooBig = resp.StatusCode
+			return true
 		})
+		if tooBig != 0 {
+			// not tried again: the same events in smaller pages, for the rest of this feed
+			lib.Printf("%s: status %d, asking for %d events per page\n", info, tooBig, smaller)
+			perPage = smaller
+			continue
+		}
 		if !got {
 			return
 		}
@@ -152,6 +192,7 @@ func restoreRepoEventsRepo(gctx context.Context, gc *ghClients, c *sql.DB, ctx *
 		if !more {
 			return
 		}
+		offset += perPage
 	}
 }
 

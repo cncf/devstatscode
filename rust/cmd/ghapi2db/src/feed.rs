@@ -10,17 +10,40 @@ use devstatscode::eventid::native_event_id;
 use devstatscode::gha::{actor_hit, zero_time, Event, Org};
 use devstatscode::ghapi::repo_name_at;
 use devstatscode::ghawriter::write_to_db;
+use devstatscode::github::Response;
 use devstatscode::gofmt;
 use devstatscode::pg::SqlArg;
 use devstatscode::project_filter::ProjectFilter;
 use devstatscode::{printf, Ctx};
 
 use crate::heartbeat::{get_project_rules, repo_owner, scope_untracked, tracked_repo, ApiPass};
-use crate::restore::{api_page, page_failed, restore_pass, RepoJob, RestoreStats};
+use crate::restore::{api_page_stop, page_failed, restore_pass, RepoJob, RestoreStats};
 
 /// Events per page; GitHub returns 422 for page 4.
 const FEED_PER_PAGE: i64 = 100;
 const FEED_MAX_PAGES: i64 = 3;
+
+/// Go `feedPageSizes`: GitHub answers 502 (or 504) after 10 seconds when a page of a feed takes
+/// too long to build (release events with many assets, 2026-12): the same part of the feed is
+/// then asked for in smaller pages. Every size divides the one before it, so a page of a smaller
+/// size starts where a page of a bigger size does. The feed is the newest
+/// `FEED_PER_PAGE * FEED_MAX_PAGES` events whatever the page size (422 beyond them).
+const FEED_PAGE_SIZES: [i64; 3] = [FEED_PER_PAGE, 10, 1];
+
+/// Go `feedSmallerPage`: the page size to ask for when a page of `per_page` events cannot be
+/// served, 0 when there is none.
+fn feed_smaller_page(per_page: i64) -> i64 {
+    FEED_PAGE_SIZES
+        .iter()
+        .copied()
+        .find(|size| *size < per_page)
+        .unwrap_or(0)
+}
+
+/// Go `feedPageTooBig`: GitHub gave up building the page.
+fn feed_page_too_big(status: u16) -> bool {
+    status == 502 || status == 504
+}
 
 /// Go `%v` of the page's oldest event time (the zero time when the page is empty).
 fn oldest_string(oldest: Option<DateTime<Utc>>) -> String {
@@ -51,21 +74,52 @@ fn restore_repo_events_repo(job: &RepoJob<'_>, filter: &ProjectFilter, stats: &m
         }
         return;
     }
-    for page in 1..=FEED_MAX_PAGES {
+    // offset - the events of the feed read so far (as GitHub counts them, before it filters the pages)
+    let mut per_page = FEED_PER_PAGE;
+    let mut offset = 0;
+    while offset < FEED_PER_PAGE * FEED_MAX_PAGES {
+        let page = offset / per_page + 1;
         let mut events: Option<Vec<Box<serde_json::value::RawValue>>> = None;
-        let info = format!("{}: {} events page {}", name, job.org_repo, page);
-        let more = api_page(ctx, &info, &mut || {
-            let r = gc.call(|cl| {
-                cl.activity_list_repository_events_raw(job.org, job.repo, FEED_PER_PAGE, page)
-            });
-            if page_failed(&r) {
-                return (r.response, false, r.error);
-            }
-            events = Some(r.value.unwrap_or_default());
-            let resp = r.response.expect("checked above");
-            let more = resp.next_page > 0;
-            (Some(resp), more, None)
-        });
+        let mut info = format!("{}: {} events page {}", name, job.org_repo, page);
+        if per_page != FEED_PER_PAGE {
+            info.push_str(&format!(" ({per_page} per page)"));
+        }
+        let smaller = feed_smaller_page(per_page);
+        let mut too_big: u16 = 0;
+        let more = api_page_stop(
+            ctx,
+            &info,
+            &mut || {
+                let r = gc.call(|cl| {
+                    cl.activity_list_repository_events_raw(job.org, job.repo, per_page, page)
+                });
+                if page_failed(&r) {
+                    return (r.response, false, r.error);
+                }
+                events = Some(r.value.unwrap_or_default());
+                let resp = r.response.expect("checked above");
+                let more = resp.next_page > 0;
+                (Some(resp), more, None)
+            },
+            Some(&mut |resp: &Response| {
+                if smaller == 0 || !feed_page_too_big(resp.status) {
+                    return false;
+                }
+                too_big = resp.status;
+                true
+            }),
+        );
+        if too_big != 0 {
+            // not tried again: the same events in smaller pages, for the rest of this feed
+            printf!(
+                "{}: status {}, asking for {} events per page\n",
+                info,
+                too_big,
+                smaller
+            );
+            per_page = smaller;
+            continue;
+        }
         let events = match events {
             Some(evs) => evs,
             None => return,
@@ -199,6 +253,7 @@ fn restore_repo_events_repo(job: &RepoJob<'_>, filter: &ProjectFilter, stats: &m
         if !more {
             return;
         }
+        offset += per_page;
     }
 }
 
@@ -225,4 +280,52 @@ pub fn sync_repo_events(ctx: &mut Ctx) -> RestoreStats {
         );
     }
     stats
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The page sizes of the events feed: 100, then 10, then 1 events per page (Go
+    /// `TestFeedPageSizes`).
+    #[test]
+    fn feed_page_sizes() {
+        assert_eq!(FEED_PAGE_SIZES, [100, 10, 1]);
+        assert_eq!((FEED_PER_PAGE, FEED_MAX_PAGES), (100, 3));
+        for (per_page, smaller) in [
+            (100, 10),
+            (10, 1),
+            (1, 0),
+            (0, 0),
+            (50, 10),
+            (5, 1),
+            (1000, 100),
+        ] {
+            assert_eq!(
+                feed_smaller_page(per_page),
+                smaller,
+                "after {per_page} per page"
+            );
+        }
+        // a page of a smaller size starts where a page of a bigger size does, and the feed's 300
+        // events are whole pages
+        for (i, size) in FEED_PAGE_SIZES.iter().enumerate() {
+            assert_eq!((FEED_PER_PAGE * FEED_MAX_PAGES) % size, 0, "{size}");
+            if i > 0 {
+                assert_eq!(FEED_PAGE_SIZES[i - 1] % size, 0, "{size}");
+            }
+        }
+        for (status, expected) in [
+            (502, true),
+            (504, true),
+            (500, false),
+            (503, false),
+            (401, false),
+            (200, false),
+            (404, false),
+            (422, false),
+        ] {
+            assert_eq!(feed_page_too_big(status), expected, "status {status}");
+        }
+    }
 }

@@ -400,6 +400,13 @@ func apiRetryWait(ctx *lib.Ctx, try int) {
 // call without any answer are tried again too (apiRetryWait, apiRetryAllowed), and what such errors make it give
 // up is remembered (apiFailed)
 func apiPage(ctx *lib.Ctx, info string, call func() (*github.Response, bool, error)) bool {
+	return apiPageStop(ctx, info, call, nil)
+}
+
+// apiPageStop - apiPage that asks stop (when given) about every HTTP 5xx or 401 answer before it is handled: when
+// stop returns true the call is not tried again and not remembered as failed, false is returned at once and the
+// caller goes on in its own way (the repository events feed asks for the same events in smaller pages)
+func apiPageStop(ctx *lib.Ctx, info string, call func() (*github.Response, bool, error), stop func(*github.Response) bool) bool {
 	failed := 0
 	for try := 1; try <= ctx.MaxGHAPIRetry; try++ {
 		resp, more, err := call()
@@ -446,6 +453,9 @@ func apiPage(ctx *lib.Ctx, info string, call func() (*github.Response, bool, err
 			continue
 		}
 		if resp != nil && (resp.StatusCode >= 500 || resp.StatusCode == 401) {
+			if stop != nil && stop(resp) {
+				return false
+			}
 			failed++
 			if !apiRetryAllowed() {
 				lib.Printf("%s: status %d, not tried again\n", info, resp.StatusCode)

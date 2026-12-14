@@ -1117,6 +1117,121 @@ fn ghapi2db_lost_api_calls_status_does_not_stop_the_sync() {
     );
 }
 
+/// The `devstats.gha_logs` messages of `gha2db_sync` / project `p1` that start with `prefix`.
+fn logged_messages(prefix: &str) -> Vec<String> {
+    let mut ctx = cpg::test_ctx();
+    ctx.pg_db = devstatscode::consts::DEVSTATS.to_string();
+    let con = devstatscode::pg::pg_conn(&ctx);
+    let snap = cpg::snapshot(
+        &con,
+        "select msg from gha_logs where prog = 'gha2db_sync' and proj = 'p1' and left(msg, $1) = $2 order by dt",
+        &[SqlArg::Int(prefix.len() as i64), SqlArg::from(prefix)],
+    );
+    con.close();
+    snap.column(0)
+}
+
+/// The logs database's clock (the default of `gha_logs.dt`).
+fn logs_now() -> String {
+    let mut ctx = cpg::test_ctx();
+    ctx.pg_db = devstatscode::consts::DEVSTATS.to_string();
+    let con = devstatscode::pg::pg_conn(&ctx);
+    let snap = cpg::snapshot(&con, "select localtimestamp::text", &[]);
+    con.close();
+    snap.column(0)[0].clone()
+}
+
+/// Delete what `gha2db_sync` logged for project `p1` since `since` ([`logs_now`]): the other
+/// cases run without logging, so these are the rows of the calling case.
+fn delete_logged_since(since: &str) {
+    let mut ctx = cpg::test_ctx();
+    ctx.pg_db = devstatscode::consts::DEVSTATS.to_string();
+    let con = devstatscode::pg::pg_conn(&ctx);
+    con.exec(
+        "delete from gha_logs where prog = 'gha2db_sync' and proj = 'p1' and dt >= $1::timestamp",
+        &[SqlArg::from(since)],
+    )
+    .unwrap();
+    con.close();
+}
+
+#[test]
+fn failed_command_output_over_the_log_limit_is_capped_in_the_logs_table() {
+    // Production, 2026-12: ghapi2db of All CNCF ended with status 3 and the sync logged its
+    // whole output (9.3 MB) as one message. Such a row matches almost any search of the logs
+    // table. A message of more than 512 KiB is stored as its first and last 256 KiB with a
+    // note between them; standard output still gets all of it. The fake ghapi2db prints a
+    // line with its database name, 1.2 MB of 3 byte characters and a last line: both cuts
+    // fall inside a character and move to its boundary.
+    const LIMIT: usize = 512 * 1024;
+    const EUROS: usize = 400_000;
+    let started = logs_now();
+    let side = both(
+        &Case::new("logcap")
+            .env("GHA2DB_SKIPLOG", "")
+            .script(
+                "ghapi2db",
+                r#"echo "g2r logcap: $PG_DB"; awk 'BEGIN { for (i = 0; i < 400000; i++) printf "€"; printf "\nend of output\n" }'; exit 3"#,
+            )
+            .metrics_only(),
+    )
+    .unwrap();
+    assert_eq!(side.out.code(), 0);
+    let out = stdout_lines(&side);
+    assert!(
+        out.contains(&"Error executing ghapi2db: exit status 3".to_string()),
+        "{} lines",
+        out.len()
+    );
+    // standard output has the whole output of the command
+    assert!(out.contains(&"€".repeat(EUROS)));
+    assert!(out.contains(&"end of output".to_string()));
+    if go_bin().is_none() {
+        delete_logged_since(&started);
+        return;
+    }
+    let mut stored = Vec::new();
+    for suffix in ["go", "rs"] {
+        let db = format!("dbtest_gha2db_sync_logcap_{suffix}");
+        let first = format!("g2r logcap: {db}\n");
+        let full = format!("{first}{}\nend of output", "€".repeat(EUROS));
+        assert!(full.len() > 2 * LIMIT);
+        // the cuts, worked out by hand: byte LIMIT/2 and byte len-LIMIT/2 are inside a "€"
+        let in_char = |at: usize| (at - first.len()) % 3;
+        let head = LIMIT / 2 - in_char(LIMIT / 2);
+        let tail = full.len() - LIMIT / 2 + (3 - in_char(full.len() - LIMIT / 2)) % 3;
+        assert!(
+            head < LIMIT / 2 && tail > full.len() - LIMIT / 2,
+            "{head} {tail}"
+        );
+        let expected = format!(
+            "{}\n(... {} bytes removed ...)\n{}",
+            &full[..head],
+            tail - head,
+            &full[tail..]
+        );
+        let rows = logged_messages(&first);
+        assert_eq!(rows.len(), 1, "{suffix}: rows of the command's output");
+        assert!(
+            rows[0] == expected,
+            "{suffix}: stored {} bytes, expected {} bytes; stored starts {:?}, ends {:?}",
+            rows[0].len(),
+            expected.len(),
+            &rows[0][..80],
+            &rows[0][rows[0].len() - 40..]
+        );
+        assert!(rows[0].len() < LIMIT + 40, "{}", rows[0].len());
+        stored.push(rows[0].replace(&db, "<db>"));
+    }
+    assert!(stored[0] == stored[1], "Go and Rust rows differ");
+    // the other messages of the two runs are stored as they were
+    assert_eq!(
+        logged_messages("Error executing ghapi2db: exit status 3"),
+        ["Error executing ghapi2db: exit status 3"; 2]
+    );
+    delete_logged_since(&started);
+}
+
 #[test]
 fn reconcile_dbs_failure_is_reported_and_ignored() {
     let side = both(
