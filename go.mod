@@ -1,6 +1,6 @@
 module github.com/cncf/devstatscode
 
-go 1.24.2
+go 1.25.0
 
 require (
 	github.com/google/go-github/v38 v38.1.0
@@ -9,7 +9,7 @@ require (
 	github.com/mattn/go-sqlite3 v1.14.53
 	github.com/rs/cors v1.11.0
 	golang.org/x/oauth2 v0.20.0
-	golang.org/x/text v0.22.0
+	golang.org/x/text v0.39.0
 	gopkg.in/yaml.v2 v2.4.0
 )
 
